@@ -1,0 +1,80 @@
+{
+  "entities": {
+    "UserMeta": {
+      "title": "UserMeta",
+      "description": "Private metadata pointer storing the last opened project ID for seamless cross-device resume.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lastProjectId": {
+          "type": "string",
+          "description": "ID of the most recently active project for cross-device resume.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["ownerId", "lastProjectId", "updatedAt"]
+    },
+    "ProjectDoc": {
+      "title": "ProjectDoc",
+      "description": "A saved plumbing schematic project owned by a single user, stored with native Maps and Lists (no nested arrays or JSON strings).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the project owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Human-readable project name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "schemaElements": {
+          "type": "array",
+          "description": "Schematic elements (pipes with {x,y} point maps, valves, texts)."
+        },
+        "projectData": {
+          "type": "object",
+          "description": "Structured take-off data (L, C, X, O, ok, prefs)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was last saved."
+        }
+      },
+      "required": ["ownerId", "name", "schemaElements", "projectData", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserMeta" },
+      "description": "Private user metadata document storing lastProjectId for cross-device resume."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/ProjectDoc" },
+      "description": "Saved plumbing projects owned exclusively by userId."
+    }
+  }
+}

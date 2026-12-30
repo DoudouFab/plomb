@@ -1,0 +1,172 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Schéma d’eau</title>
+<style>
+body{margin:0;font:14px/1.4 "Segoe UI",sans-serif;background:#fff;color:#0f2f57;display:flex;flex-direction:column;height:100vh}
+header{display:flex;flex-wrap:wrap;gap:6px;padding:8px 10px;border-bottom:3px solid #1d5fa8;align-items:center;background:#eef5fc}
+button{font:inherit;border:1px solid #9dbfe4;background:#fff;color:#0f2f57;border-radius:5px;padding:5px 10px;cursor:pointer}
+button.on{background:#1d5fa8;color:#fff}
+#aide{padding:3px 10px;color:#46688f}
+main{flex:1;overflow:auto}svg{display:block;min-width:900px;width:100%;touch-action:none}
+@media print{header,#aide{display:none}body{display:block;height:auto}svg{min-width:0}@page{size:A4 landscape;margin:8mm}}
+nav{display:flex;gap:4px;padding:8px 10px 0;background:#eef5fc}nav .on{font-weight:700}
+#lignes,#courses{padding:10px}table{border-collapse:collapse;margin-bottom:16px}td,th{border-bottom:1px solid #d5e5f5;padding:4px 6px;text-align:left}th{color:#1d5fa8}
+input[type=number]{width:60px}input.r{width:90px}tr.hl{background:#fff3d6}
+@media print{nav{display:none}}
+</style></head><body>
+<nav><button data-o="plan">Schéma</button><button data-o="lignes">Lignes et pièces</button><button data-o="courses">Ma liste de courses</button></nav>
+<header>
+<button data-m="sel">Sélection</button><button data-m="f">Tuyau froid</button><button data-m="c">Tuyau chaud</button><button data-m="v">Vanne</button><button data-m="t">Texte</button>
+<button id="mod">Modifier le texte</button><button id="rot">Pivoter</button><button id="del">Supprimer</button><button id="undo">Annuler</button>
+<button id="save">Enregistrer</button><button id="open">Ouvrir</button><button id="png">Image PNG</button><button id="print">Imprimer</button><button id="reset">Schéma d’origine</button>
+<input type="file" id="file" accept=".json" hidden></header>
+<div id="aide"></div><main><svg id="s" viewBox="0 0 1400 980" xmlns="http://www.w3.org/2000/svg"></svg><div id="lignes"></div><div id="courses"></div></main>
+<script>
+const P=(c,...n)=>{const p=[];for(let i=0;i<n.length;i+=2)p.push([n[i],n[i+1]]);return{t:'p',c,p}},V=(x,y)=>({t:'v',x,y}),T=(x,y,s,r=0)=>({t:'t',x,y,s,r});
+function origine(){return[
+P('f',500,820,900,820),P('f',580,820,580,940),T(570,915,'{pom}',-90),T(590,955,'Pompes'),T(700,865,'Collecteur {#pom} voies'),
+P('c',560,780,860,780),
+P('f',970,520,970,750),P('f',970,520,1070,520),T(985,510,'{cpt}'),T(1080,525,'Compteur'),T(1005,720,'Collecteur {#cpt} voies',-90),
+P('f',970,560,760,560),P('f',970,620,690,620),P('f',970,680,620,680),P('f',970,740,520,740),
+...[520,560,620,680,740].map(y=>V(970,y)),...[520,620,690,760,880].map(x=>V(x,820)),...[605,675,745].map(x=>V(x,780)),V(470,780),
+P('f',620,820,620,450,420,450),P('c',605,780,605,435,420,435),P('f',420,420,420,520),P('f',420,420,370,420),P('f',420,520,370,520),
+P('f',420,470,370,470),V(390,470),T(230,475,'Attente EF {att}'),T(250,405,'Coll. cuisine {#cui} voies'),T(250,425,'Éviers {evi}'),T(285,525,'L-V {lv}'),T(595,650,'Rez cuisine {cuiF}',-90),
+P('f',690,820,690,320,400,320),P('c',675,780,675,335,350,335),P('f',400,260,400,350),P('f',400,260,330,260),P('f',400,350,330,350),
+V(380,260),V(400,260),V(380,350),V(400,350),T(285,265,'WC {wc}'),T(285,355,'LM {lm}'),T(390,345,'Coll. {#rez} voies',-90),T(668,560,'Rez n°1 {rezF}',-90),
+P('f',760,820,760,200),P('c',745,780,745,215),T(735,500,'{etC}',-90),T(775,500,'{etF}',-90),
+P('f',600,200,1280,200),P('c',615,215,1295,215),T(690,190,'{etF}'),T(640,240,'{etC}'),T(800,245,'Collecteur vannes {#evF} voies'),
+P('f',600,200,600,80),P('c',615,215,615,150),P('f',600,80,660,80),P('f',600,140,660,140),V(600,200),V(600,80),V(600,140),V(670,215),
+T(670,85,'WC {e1w}'),T(670,145,'LM {e1l}'),T(580,190,'2° – Coll. {#e1} voies',-90),
+P('f',900,200,900,80),P('c',915,215,915,90,950,90),P('c',915,135,950,135),P('f',900,80,950,80),P('f',900,125,950,125),P('f',900,170,950,170),V(900,200),V(900,80),V(900,125),V(900,170),V(915,215),
+T(880,45,'SDB'),T(960,85,'Bain {bai}'),T(960,130,'LM {bal}'),T(960,175,'WC {baw}'),T(885,195,'Coll. {#ba} voies',-90),
+P('f',1150,200,1150,80),P('c',1180,215,1165,90,1200,90),P('c',1170,160,1200,160),P('f',1150,80,1200,80),P('f',1150,125,1200,125),P('f',1150,170,1200,170),V(1150,200),V(1150,80),V(1150,125),V(1150,170),V(1175,215),
+T(1140,45,'SDB'),T(1210,85,'Douche {dou}'),T(1210,130,'MAL {mal}'),T(1210,175,'LM {dol}'),T(1135,190,'Coll. {#do} voies',-90),
+P('f',250,650,250,880),P('f',180,660,250,660),P('f',180,710,250,710),P('f',180,800,250,800),P('f',180,880,250,880),...[660,710,800,880].map(y=>V(250,y)),
+P('f',250,740,520,740,520,820),P('c',180,685,470,685,470,780,560,780),
+T(80,665,'Shell caves {she}'),T(80,715,'Ch. E {che}'),T(80,805,'Ext. AR {ear}'),T(80,885,'Ext. AV {eav}'),T(360,677,'{ecs}'),T(330,730,'Caves / ext. {cav}'),
+P('f',60,40,110,40),T(120,45,'Eau froide'),P('c',60,70,110,70),T(120,75,'Eau chaude'),V(85,100),T(120,105,'Vanne')].map(o=>{if(o.t=='p'){const k=o.c+o.p[0]+','+o.p.at(-1);for(const r of LG)if(r[3].split(' ').includes(k))o.l=r[0]}return o})}
+const LG=`pom|Arrivée pompes|26|f580,820,580,940
+cpt|Arrivée compteur|26|f970,520,1070,520
+cav|Caves / ext. (froid)|26|f970,740,520,740 f250,740,520,820
+ecs|Caves (chaud)|26|c180,685,560,780
+che|Chauffe-eau|26|f180,710,250,710
+she|Shell caves|16|f180,660,250,660
+ear|Extérieur AR|16|f180,800,250,800
+eav|Extérieur AV|16|f180,880,250,880
+cuiF|Cuisine (froid)|20|f970,680,620,680 f620,820,420,450
+cuiC|Cuisine (chaud)|20|c605,780,420,435
+evi|Éviers|16|f420,420,370,420
+lv|Lave-vaisselle|16|f420,520,370,520
+att|Attente eau froide|16|f420,470,370,470
+rezF|Rez n°1 (froid)|20|f970,620,690,620 f690,820,400,320
+rezC|Rez n°1 (chaud)|20|c675,780,350,335
+wc|Rez WC|16|f400,260,330,260
+lm|Rez LM|16|f400,350,330,350
+etF|Étage (froid)|20|f970,560,760,560 f760,820,760,200 f600,200,1280,200
+etC|Étage (chaud)|20|c745,780,745,215 c615,215,1295,215
+e1w|2° WC|16|f600,80,660,80
+e1l|2° LM (+ chaud)|16|f600,140,660,140 c615,215,615,150
+bai|SDB bain|20|f900,80,950,80 c915,215,950,90
+bal|SDB bain LM|16|f900,125,950,125 c915,135,950,135
+baw|SDB bain WC|16|f900,170,950,170
+dou|Douche|16|f1150,80,1200,80 c1180,215,1200,90
+mal|SDB douche MAL|16|f1150,125,1200,125
+dol|SDB douche LM|16|f1150,170,1200,170 c1170,160,1200,160`.split('\n').map(r=>r.split('|'));
+const COL=`pom|Pompes|5|26|froid
+cpt|Compteur|5|26|froid
+chd|Chaud (bas)|3|26|chaud
+cav|Caves / ext.|4|26|froid
+cui|Cuisine|3|20|froid
+rez|Rez n°1|2|20|froid
+evF|Vannes étage froid|4|20|froid
+evC|Vannes étage chaud|4|20|chaud
+e1|2° étage|3|20|froid
+ba|SDB bain froid|3|20|froid
+baC|SDB bain chaud|2|20|chaud
+do|SDB douche froid|3|20|froid
+doC|SDB douche chaud|2|20|chaud`.split('\n').map(r=>r.split('|'));
+const DN=['16','20','26','32'],PC=[['ce','Coudes égaux'],['cr','Coudes réduits'],['te','T égaux'],['tr','T réduits']];
+const ligne=(id,n,d)=>({id,n,d,m:0,ce:0,cr:0,te:0,tr:0,crd:'',trd:''});
+const base=()=>({L:LG.map(r=>ligne(r[0],r[1],r[2])),C:COL.map(r=>({id:r[0],n:r[1],v:+r[2],d:r[3],f:r[4],q:1})),X:[],ok:{}});
+const txt=s=>s.replace(/\{(#?)(\w+)\}/g,(a,h,id)=>{const o=(h?S.C:S.L).find(x=>x.id==id);return!o?a:h?o.v:'Ø'+o.d+(o.m?' ('+o.m+' m)':'')})
+const s=document.getElementById('s'),aide=document.getElementById('aide'),K='schemaEau2';
+let S,D,mode='sel',sel=[],hist=[],draw=null,drag=null,box=null;
+try{const z=JSON.parse(localStorage.getItem(K));D=z.D;S=z.S}catch(e){}
+if(!D||!S){S=base();D=origine()}
+const keep=()=>{try{localStorage.setItem(K,JSON.stringify({D,S}))}catch(e){}},snap=()=>{hist.push(JSON.stringify({D,S}));if(hist.length>80)hist.shift()};
+const esc=t=>String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+const col=c=>c=='c'?'#d63a2f':'#174a86';
+const has=(i,j)=>sel.some(a=>a[0]==i&&(j===undefined||a[1]===j));
+function render(){
+let h='<rect width="1400" height="980" fill="#fff"/>';
+const order={p:0,v:1,t:2};
+D.map((o,i)=>[o,i]).sort((a,b)=>order[a[0].t]-order[b[0].t]).forEach(([o,i])=>{
+const hi=has(i)?'#f59e0b':null;
+if(o.t=='p'){const pts=o.p.join(' ');
+h+=`<g data-i="${i}" fill="none"><polyline points="${pts}" stroke="transparent" stroke-width="14"/><polyline points="${pts}" stroke="${hi||col(o.c)}" stroke-width="3"/></g>`;
+if(hi)o.p.forEach((q,j)=>h+=`<circle data-i="${i}" data-j="${j}" cx="${q[0]}" cy="${q[1]}" r="6" fill="#fff" stroke="#f59e0b" stroke-width="2"/>`)}
+else if(o.t=='v')h+=`<g data-i="${i}"><circle cx="${o.x}" cy="${o.y}" r="10" fill="transparent"/><path d="M${o.x-7} ${o.y-7}l14 14m0-14l-14 14" stroke="${hi||'#0f2f57'}" stroke-width="2.5"/></g>`;
+else h+=`<text data-i="${i}" x="${o.x}" y="${o.y}" transform="rotate(${o.r} ${o.x} ${o.y})" font-family="Segoe UI,sans-serif" font-size="16" fill="${hi||'#0f2f57'}">${esc(txt(o.s))}</text>`});
+if(draw)h+=`<polyline points="${draw.p.join(' ')}" fill="none" stroke="${col(draw.c)}" stroke-width="3" stroke-dasharray="6 4"/>`;
+if(box)h+=`<rect x="${Math.min(box[0],box[2])}" y="${Math.min(box[1],box[3])}" width="${Math.abs(box[2]-box[0])}" height="${Math.abs(box[3]-box[1])}" fill="#1d5fa822" stroke="#1d5fa8"/>`;
+s.innerHTML=h}
+const pos=e=>{const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(s.getScreenCTM().inverse());return[Math.round(p.x/5)*5,Math.round(p.y/5)*5]};
+function setMode(m){finish();mode=m;sel=[];document.querySelectorAll('[data-m]').forEach(b=>b.classList.toggle('on',b.dataset.m==m));
+aide.textContent=m=='sel'?'Glisse un élément ou ses points. Trace un cadre dans le vide pour déplacer un groupe. Double-clic : texte à modifier, ou tuyau pour ouvrir sa ligne.':m=='v'?'Clique pour poser une vanne.':m=='t'?'Clique où placer le texte.':'Clique chaque coude, puis Entrée ou double-clic pour terminer (angles droits automatiques).';render()}
+function finish(){if(draw){const p=draw.p.filter((q,i,a)=>!i||q+''!=a[i-1]);if(p.length>1){snap();const id='n'+Date.now();S.L.push(ligne(id,'Nouvelle ligne '+(draw.c=='c'?'(chaud)':'(froid)'),'16'));D.push({t:'p',c:draw.c,p,l:id});keep();panneau()}draw=null;render()}}
+s.onpointerdown=e=>{const [x,y]=pos(e);
+if(mode=='v'){snap();D.push(V(x,y));keep();return render()}
+if(mode=='t'){const t=prompt('Texte :');if(t){snap();D.push(T(x,y,t));keep();render()}return}
+if(mode!='sel'){let q=[x,y];if(!draw)draw={c:mode,p:[q]};else{const l=draw.p.at(-1);q=Math.abs(x-l[0])>Math.abs(y-l[1])?[x,l[1]]:[l[0],y];draw.p.push(q)}return render()}
+const g=e.target.closest('[data-i]');
+if(g){const i=+g.dataset.i,j=g.dataset.j;
+if(j!==undefined)sel=[[i,+j]];else if(!has(i))sel=[[i]];
+drag={at:[x,y],base:JSON.stringify({D,S}),moved:false}}else{sel=[];box=[x,y,x,y]}
+s.setPointerCapture(e.pointerId);render()};
+s.onpointermove=e=>{const [x,y]=pos(e);
+if(box){box[2]=x;box[3]=y;return render()}
+if(!drag)return;const dx=x-drag.at[0],dy=y-drag.at[1];if(!dx&&!dy&&!drag.moved)return;drag.moved=true;D=JSON.parse(drag.base).D;
+sel.forEach(([i,j])=>{const o=D[i];if(o.t=='p')o.p.forEach((q,k)=>{if(j===undefined||j==k){q[0]+=dx;q[1]+=dy}});else{o.x+=dx;o.y+=dy}});render()};
+s.onpointerup=()=>{if(box){const [a,b,c,d]=box,inn=(x,y)=>x>=Math.min(a,c)&&x<=Math.max(a,c)&&y>=Math.min(b,d)&&y<=Math.max(b,d);
+D.forEach((o,i)=>{if(o.t=='p')o.p.forEach((q,j)=>inn(...q)&&sel.push([i,j]));else if(inn(o.x,o.y))sel.push([i])});box=null}
+if(drag&&drag.moved){hist.push(drag.base);keep()}drag=null;render()};
+function edit(){const o=sel.length&&D[sel[0][0]];if(!o||o.t!='t')return;const t=prompt('Texte :',o.s);if(t){snap();o.s=t;keep();render()}}
+s.ondblclick=()=>draw?finish():edit();
+function del(){if(!sel.length)return;snap();const ids=new Set(sel.map(a=>a[0]));D=D.filter((o,i)=>!ids.has(i));sel=[];keep();render()}
+function undo(){if(hist.length){({D,S}=JSON.parse(hist.pop()));sel=[];keep();render();panneau()}}
+function dl(name,url){const a=document.createElement('a');a.href=url;a.download=name;a.click()}
+const $=id=>document.getElementById(id);
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>setMode(b.dataset.m));
+$('mod').onclick=edit;$('del').onclick=del;$('undo').onclick=undo;
+$('rot').onclick=()=>{snap();sel.forEach(([i])=>{const o=D[i];if(o.t=='t')o.r=o.r?0:-90});keep();render()};
+$('save').onclick=()=>dl('schema_eau.json',URL.createObjectURL(new Blob([JSON.stringify({D,S})],{type:'application/json'})));
+$('open').onclick=()=>$('file').click();
+$('file').onchange=async e=>{try{const n=JSON.parse(await e.target.files[0].text());if(!n.D||!n.S)throw 0;snap();D=n.D;S=n.S;panneau();sel=[];keep();render()}catch(x){aide.textContent='Fichier illisible : choisis un .json enregistré avec cet outil.'}e.target.value=''};
+$('png').onclick=()=>{sel=[];render();const i=new Image;i.onload=()=>{const c=document.createElement('canvas');c.width=2800;c.height=1960;c.getContext('2d').drawImage(i,0,0,2800,1960);dl('schema_eau.png',c.toDataURL())};
+const x=s.outerHTML.replace('<svg ','<svg width="1400" height="980" ');i.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(x)};
+$('print').onclick=()=>{sel=[];render();print()};
+$('reset').onclick=()=>{snap();S=base();D=origine();sel=[];keep();render();panneau()};
+onkeydown=e=>{if(/INPUT|SELECT/.test(e.target.tagName))return;if(e.key=='Enter')finish();if(e.key=='Escape'){draw=null;sel=[];render()}if(e.key=='Delete')del();if(e.ctrlKey&&e.key=='z'){e.preventDefault();undo()}};
+const opt=(a,v)=>a.map(x=>`<option ${x==v?'selected':''}>${x}</option>`).join('');
+const inp=(k,i,f,v,t='number',cl='')=>`<input type="${t}" min="0" step="any" class="${cl}" data-k="${k}" data-n="${i}" data-f="${f}" value="${String(v).replace(/"/g,'&quot;')}">`;
+const sd=(k,i,d)=>`<select data-k="${k}" data-n="${i}" data-f="d">${opt(DN,d)}</select>`;
+const red=(o,f)=>o[f+'d']||(f=='cr'?o.d+'×16':o.d+'×16×'+o.d);
+function panneau(){
+$('lignes').innerHTML='<h3>Lignes</h3><table><tr><th>Ligne<th>Ø<th>Mètres<th>Ajouter m'+PC.map(p=>'<th>'+p[1]).join('')+'</tr>'+S.L.map((o,i)=>`<tr data-l="${o.id}"><td>${inp('L',i,'n',o.n,'text')}<td>${sd('L',i,o.d)}<td>${inp('L',i,'m',o.m)}<td>${inp('L',i,'plus','')}`+
+PC.map(([f])=>'<td>'+inp('L',i,f,o[f])+(f[1]=='r'?' '+inp('L',i,f+'d',red(o,f),'text','r'):'')).join('')).join('')+'</table><h3>Collecteurs</h3><table><tr><th>Collecteur<th>Voies<th>Ø<th>Eau<th>Quantité</tr>'+
+S.C.map((o,i)=>`<tr><td>${inp('C',i,'n',o.n,'text')}<td>${inp('C',i,'v',o.v)}<td>${sd('C',i,o.d)}<td>${o.f}<td>${inp('C',i,'q',o.q)}`).join('')+'</table>';courses()}
+function courses(){const T={},add=(k,q,u='pc')=>{if(q>0){T[k]=T[k]||[0,u];T[k][0]+=q}};
+S.L.forEach(o=>{add('Tuyau Ø'+o.d,+o.m,'m');add('Coude égal Ø'+o.d,+o.ce);add('Coude réduit '+red(o,'cr'),+o.cr);add('T égal Ø'+o.d,+o.te);add('T réduit '+red(o,'tr'),+o.tr)});
+S.C.forEach(o=>add(`Collecteur ${o.v} voies Ø${o.d} (${o.f})`,+o.q));
+add('Vanne (comptées sur le schéma, hors légende)',D.filter(o=>o.t=='v').length-1);
+$('courses').innerHTML='<h3>Ma liste de courses</h3><table><tr><th>Acheté<th>Article<th>Quantité</tr>'+Object.keys(T).sort().map(k=>`<tr><td><input type="checkbox" data-ok="${esc(k)}" ${S.ok[k]?'checked':''}><td>${esc(k)}<td>${Math.round(T[k][0]*100)/100} ${T[k][1]}`).join('')+
+S.X.map((o,i)=>`<tr><td><input type="checkbox" data-k="X" data-n="${i}" data-f="ok" ${o.ok?'checked':''}><td>${inp('X',i,'n',o.n,'text')}<td>${inp('X',i,'q',o.q)}`).join('')+'</table><button id="plus">Ajouter un article</button> <button id="pr">Imprimer la liste</button>';
+$('plus').onclick=()=>{snap();S.X.push({n:'',q:1});keep();courses()};$('pr').onclick=()=>print()}
+function onglet(n){finish();['lignes','courses'].forEach(i=>$(i).style.display=i==n?'block':'none');s.style.display=n=='plan'?'block':'none';aide.style.display=n=='plan'?'':'none';
+document.querySelectorAll('[data-o]').forEach(b=>b.classList.toggle('on',b.dataset.o==n));
+document.querySelectorAll('[data-m],#mod,#rot,#del,#png,#print').forEach(b=>b.hidden=n!='plan');panneau();render()}
+document.querySelector('main').addEventListener('change',e=>{const t=e.target,d=t.dataset;if(d.ok!==undefined){snap();S.ok[d.ok]=t.checked;return keep()}if(!d.k)return;snap();const o=S[d.k][d.n];
+if(d.f=='plus')o.m=Math.round((+o.m + +t.value)*100)/100;else o[d.f]=t.type=='checkbox'?t.checked:t.type=='number'?+t.value:t.value;keep();render();
+if(d.f=='plus'){panneau()}else if(d.f=='d'){panneau()}else courses()});
+document.querySelectorAll('[data-o]').forEach(b=>b.onclick=()=>onglet(b.dataset.o));
+s.addEventListener('dblclick',e=>{const g=e.target.closest('[data-i]'),o=g&&D[g.dataset.i];if(mode=='sel'&&o&&o.l){onglet('lignes');const r=document.querySelector(`tr[data-l="${o.l}"]`);if(r){r.classList.add('hl');r.scrollIntoView({block:'center'})}}});
+setMode('sel');onglet('plan');
+</script></body></html>

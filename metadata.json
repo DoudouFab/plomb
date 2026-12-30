@@ -1,0 +1,6 @@
+{
+  "name": "PlombPlan",
+  "description": "Éditeur de schéma d'eau interactif, métré des lignes multicouches et liste d'achat liée au catalogue Discount-Plomberie.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

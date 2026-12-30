@@ -1,0 +1,100 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Schéma d’eau</title>
+<style>
+body{margin:0;font:14px/1.4 "Segoe UI",sans-serif;background:#fff;color:#0f2f57;display:flex;flex-direction:column;height:100vh}
+header{display:flex;flex-wrap:wrap;gap:6px;padding:8px 10px;border-bottom:3px solid #1d5fa8;align-items:center;background:#eef5fc}
+button{font:inherit;border:1px solid #9dbfe4;background:#fff;color:#0f2f57;border-radius:5px;padding:5px 10px;cursor:pointer}
+button.on{background:#1d5fa8;color:#fff}
+#aide{padding:3px 10px;color:#46688f}
+main{flex:1;overflow:auto}svg{display:block;min-width:900px;width:100%;touch-action:none}
+@media print{header,#aide{display:none}body{display:block;height:auto}svg{min-width:0}@page{size:A4 landscape;margin:8mm}}
+</style></head><body>
+<header>
+<button data-m="sel">Sélection</button><button data-m="f">Tuyau froid</button><button data-m="c">Tuyau chaud</button><button data-m="v">Vanne</button><button data-m="t">Texte</button>
+<button id="mod">Modifier le texte</button><button id="rot">Pivoter</button><button id="del">Supprimer</button><button id="undo">Annuler</button>
+<button id="save">Enregistrer</button><button id="open">Ouvrir</button><button id="png">Image PNG</button><button id="print">Imprimer</button><button id="reset">Schéma d’origine</button>
+<input type="file" id="file" accept=".json" hidden></header>
+<div id="aide"></div><main><svg id="s" viewBox="0 0 1400 980" xmlns="http://www.w3.org/2000/svg"></svg></main>
+<script>
+const P=(c,...n)=>{const p=[];for(let i=0;i<n.length;i+=2)p.push([n[i],n[i+1]]);return{t:'p',c,p}},V=(x,y)=>({t:'v',x,y}),T=(x,y,s,r=0)=>({t:'t',x,y,s,r});
+function origine(){return[
+P('f',500,820,900,820),P('f',580,820,580,940),T(570,915,'Ø26',-90),T(590,955,'Pompes'),T(700,865,'Collecteur 5 voies'),
+P('c',560,780,860,780),
+P('f',970,520,970,750),P('f',970,520,1070,520),T(985,510,'Ø26'),T(1080,525,'Compteur'),T(1005,720,'Collecteur 5 voies',-90),
+P('f',970,560,760,560),P('f',970,620,690,620),P('f',970,680,620,680),P('f',970,740,520,740),
+...[520,560,620,680,740].map(y=>V(970,y)),...[520,620,690,760,880].map(x=>V(x,820)),...[605,675,745].map(x=>V(x,780)),V(470,780),
+P('f',620,820,620,450,420,450),P('c',605,780,605,435,420,435),P('f',420,420,420,520),P('f',420,420,370,420),P('f',420,520,370,520),
+T(320,425,'Éviers'),T(320,525,'L-V'),T(595,650,'Rez cuisine Ø20',-90),
+P('f',690,820,690,320,400,320),P('c',675,780,675,335,350,335),P('f',400,260,400,350),P('f',400,260,330,260),P('f',400,350,330,350),
+V(380,260),V(400,260),V(380,350),V(400,350),T(285,265,'WC'),T(285,355,'LM'),T(390,345,'Coll. 2 voies',-90),T(668,560,'Rez n°1 Ø20',-90),
+P('f',760,820,760,200),P('c',745,780,745,215),T(735,500,'Ø20',-90),T(775,500,'Ø20',-90),
+P('f',600,200,1280,200),P('c',615,215,1295,215),T(690,190,'Ø20'),T(640,240,'Ø20'),T(800,245,'Collecteur vannes 4 voies'),
+P('f',600,200,600,80),P('c',615,215,615,150),P('f',600,80,660,80),P('f',600,140,660,140),V(600,200),V(600,80),V(600,140),V(670,215),
+T(670,85,'WC Ø16'),T(670,145,'LM Ø16'),T(580,190,'2° – Coll. 3 voies',-90),
+P('f',900,200,900,80),P('c',915,215,915,90,950,90),P('c',915,135,950,135),P('f',900,80,950,80),P('f',900,125,950,125),P('f',900,170,950,170),V(900,200),V(900,80),V(900,125),V(900,170),V(915,215),
+T(880,45,'SDB'),T(960,85,'Bain Ø20'),T(960,130,'LM Ø16'),T(960,175,'WC Ø16'),T(885,195,'Coll. 3 voies',-90),
+P('f',1150,200,1150,80),P('c',1180,215,1165,90,1200,90),P('c',1170,160,1200,160),P('f',1150,80,1200,80),P('f',1150,125,1200,125),P('f',1150,170,1200,170),V(1150,200),V(1150,80),V(1150,125),V(1150,170),V(1175,215),
+T(1140,45,'SDB'),T(1210,85,'Douche Ø16'),T(1210,130,'MAL Ø16'),T(1210,175,'LM Ø16'),T(1135,190,'Coll. 3 voies',-90),
+P('f',250,650,250,880),P('f',180,660,250,660),P('f',180,710,250,710),P('f',180,800,250,800),P('f',180,880,250,880),...[660,710,800,880].map(y=>V(250,y)),
+P('f',250,740,520,740,520,820),P('c',180,685,470,685,470,780,560,780),
+T(80,665,'Shell caves Ø16'),T(80,715,'Ch. E Ø26'),T(80,805,'Ext. AR Ø16'),T(80,885,'Ext. AV Ø16'),T(360,677,'Ø26'),T(330,730,'Caves / ext. Ø26'),
+P('f',60,40,110,40),T(120,45,'Eau froide'),P('c',60,70,110,70),T(120,75,'Eau chaude'),V(85,100),T(120,105,'Vanne')]}
+const s=document.getElementById('s'),aide=document.getElementById('aide'),K='schemaEau1';
+let D,mode='sel',sel=[],hist=[],draw=null,drag=null,box=null;
+try{D=JSON.parse(localStorage.getItem(K))}catch(e){}
+if(!Array.isArray(D))D=origine();
+const keep=()=>{try{localStorage.setItem(K,JSON.stringify(D))}catch(e){}},snap=()=>{hist.push(JSON.stringify(D));if(hist.length>80)hist.shift()};
+const esc=t=>String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+const col=c=>c=='c'?'#d63a2f':'#174a86';
+const has=(i,j)=>sel.some(a=>a[0]==i&&(j===undefined||a[1]===j));
+function render(){
+let h='<rect width="1400" height="980" fill="#fff"/>';
+const order={p:0,v:1,t:2};
+D.map((o,i)=>[o,i]).sort((a,b)=>order[a[0].t]-order[b[0].t]).forEach(([o,i])=>{
+const hi=has(i)?'#f59e0b':null;
+if(o.t=='p'){const pts=o.p.join(' ');
+h+=`<g data-i="${i}" fill="none"><polyline points="${pts}" stroke="transparent" stroke-width="14"/><polyline points="${pts}" stroke="${hi||col(o.c)}" stroke-width="3"/></g>`;
+if(hi)o.p.forEach((q,j)=>h+=`<circle data-i="${i}" data-j="${j}" cx="${q[0]}" cy="${q[1]}" r="6" fill="#fff" stroke="#f59e0b" stroke-width="2"/>`)}
+else if(o.t=='v')h+=`<g data-i="${i}"><circle cx="${o.x}" cy="${o.y}" r="10" fill="transparent"/><path d="M${o.x-7} ${o.y-7}l14 14m0-14l-14 14" stroke="${hi||'#0f2f57'}" stroke-width="2.5"/></g>`;
+else h+=`<text data-i="${i}" x="${o.x}" y="${o.y}" transform="rotate(${o.r} ${o.x} ${o.y})" font-family="Segoe UI,sans-serif" font-size="16" fill="${hi||'#0f2f57'}">${esc(o.s)}</text>`});
+if(draw)h+=`<polyline points="${draw.p.join(' ')}" fill="none" stroke="${col(draw.c)}" stroke-width="3" stroke-dasharray="6 4"/>`;
+if(box)h+=`<rect x="${Math.min(box[0],box[2])}" y="${Math.min(box[1],box[3])}" width="${Math.abs(box[2]-box[0])}" height="${Math.abs(box[3]-box[1])}" fill="#1d5fa822" stroke="#1d5fa8"/>`;
+s.innerHTML=h}
+const pos=e=>{const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(s.getScreenCTM().inverse());return[Math.round(p.x/5)*5,Math.round(p.y/5)*5]};
+function setMode(m){finish();mode=m;sel=[];document.querySelectorAll('[data-m]').forEach(b=>b.classList.toggle('on',b.dataset.m==m));
+aide.textContent=m=='sel'?'Glisse un élément ou ses points. Trace un cadre dans le vide pour déplacer un groupe. Double-clic sur un texte pour le changer.':m=='v'?'Clique pour poser une vanne.':m=='t'?'Clique où placer le texte.':'Clique chaque coude, puis Entrée ou double-clic pour terminer (angles droits automatiques).';render()}
+function finish(){if(draw){const p=draw.p.filter((q,i,a)=>!i||q+''!=a[i-1]);if(p.length>1){snap();D.push({t:'p',c:draw.c,p});keep()}draw=null;render()}}
+s.onpointerdown=e=>{const [x,y]=pos(e);
+if(mode=='v'){snap();D.push(V(x,y));keep();return render()}
+if(mode=='t'){const t=prompt('Texte :');if(t){snap();D.push(T(x,y,t));keep();render()}return}
+if(mode!='sel'){let q=[x,y];if(!draw)draw={c:mode,p:[q]};else{const l=draw.p.at(-1);q=Math.abs(x-l[0])>Math.abs(y-l[1])?[x,l[1]]:[l[0],y];draw.p.push(q)}return render()}
+const g=e.target.closest('[data-i]');
+if(g){const i=+g.dataset.i,j=g.dataset.j;
+if(j!==undefined)sel=[[i,+j]];else if(!has(i))sel=[[i]];
+drag={at:[x,y],base:JSON.stringify(D),moved:false}}else{sel=[];box=[x,y,x,y]}
+s.setPointerCapture(e.pointerId);render()};
+s.onpointermove=e=>{const [x,y]=pos(e);
+if(box){box[2]=x;box[3]=y;return render()}
+if(!drag)return;const dx=x-drag.at[0],dy=y-drag.at[1];if(!dx&&!dy&&!drag.moved)return;drag.moved=true;D=JSON.parse(drag.base);
+sel.forEach(([i,j])=>{const o=D[i];if(o.t=='p')o.p.forEach((q,k)=>{if(j===undefined||j==k){q[0]+=dx;q[1]+=dy}});else{o.x+=dx;o.y+=dy}});render()};
+s.onpointerup=()=>{if(box){const [a,b,c,d]=box,inn=(x,y)=>x>=Math.min(a,c)&&x<=Math.max(a,c)&&y>=Math.min(b,d)&&y<=Math.max(b,d);
+D.forEach((o,i)=>{if(o.t=='p')o.p.forEach((q,j)=>inn(...q)&&sel.push([i,j]));else if(inn(o.x,o.y))sel.push([i])});box=null}
+if(drag&&drag.moved){hist.push(drag.base);keep()}drag=null;render()};
+function edit(){const o=sel.length&&D[sel[0][0]];if(!o||o.t!='t')return;const t=prompt('Texte :',o.s);if(t){snap();o.s=t;keep();render()}}
+s.ondblclick=()=>draw?finish():edit();
+function del(){if(!sel.length)return;snap();const ids=new Set(sel.map(a=>a[0]));D=D.filter((o,i)=>!ids.has(i));sel=[];keep();render()}
+function undo(){if(hist.length){D=JSON.parse(hist.pop());sel=[];keep();render()}}
+function dl(name,url){const a=document.createElement('a');a.href=url;a.download=name;a.click()}
+const $=id=>document.getElementById(id);
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>setMode(b.dataset.m));
+$('mod').onclick=edit;$('del').onclick=del;$('undo').onclick=undo;
+$('rot').onclick=()=>{snap();sel.forEach(([i])=>{const o=D[i];if(o.t=='t')o.r=o.r?0:-90});keep();render()};
+$('save').onclick=()=>dl('schema_eau.json',URL.createObjectURL(new Blob([JSON.stringify(D)],{type:'application/json'})));
+$('open').onclick=()=>$('file').click();
+$('file').onchange=async e=>{try{const n=JSON.parse(await e.target.files[0].text());if(!Array.isArray(n))throw 0;snap();D=n;sel=[];keep();render()}catch(x){aide.textContent='Fichier illisible : choisis un .json enregistré avec cet outil.'}e.target.value=''};
+$('png').onclick=()=>{sel=[];render();const i=new Image;i.onload=()=>{const c=document.createElement('canvas');c.width=2800;c.height=1960;c.getContext('2d').drawImage(i,0,0,2800,1960);dl('schema_eau.png',c.toDataURL())};
+const x=s.outerHTML.replace('<svg ','<svg width="1400" height="980" ');i.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(x)};
+$('print').onclick=()=>{sel=[];render();print()};
+$('reset').onclick=()=>{snap();D=origine();sel=[];keep();render()};
+onkeydown=e=>{if(e.key=='Enter')finish();if(e.key=='Escape'){draw=null;sel=[];render()}if(e.key=='Delete')del();if(e.ctrlKey&&e.key=='z'){e.preventDefault();undo()}};
+setMode('sel');
+</script></body></html>

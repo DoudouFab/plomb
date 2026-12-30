@@ -1,0 +1,223 @@
+import { TubeFinish, WaterType } from './plumbing';
+
+export type DirKey = '+x' | '-x' | '+y' | '-y' | '+z' | '-z';
+
+export type BuilderDiameter = '16' | '20' | '25' | '26' | '32';
+
+export type BuilderNodeKind =
+  | 'compteur'
+  | 'tube'
+  | 'coude'
+  | 'te'
+  | 'vanne'
+  | 'collecteur'
+  | 'raccord';
+
+export type StartFixtureType =
+  | 'compteur_f_20_27'
+  | 'compteur_f_26_34'
+  | 'pehd_25'
+  | 'pehd_32'
+  | 'chauffe_eau'
+  | 'attente_cuivre';
+
+export type TerminalFixtureType =
+  | 'raccord_f_15_21'
+  | 'raccord_m_15_21'
+  | 'raccord_f_20_27'
+  | 'applique_cloison'
+  | 'wc'
+  | 'lavabo'
+  | 'evier'
+  | 'douche'
+  | 'baignoire'
+  | 'lave_linge'
+  | 'lave_vaisselle'
+  | 'robinet_ext'
+  | 'chauffe_eau'
+  | 'adoucisseur';
+
+export interface FixtureConnectionRef {
+  nodeId: string;
+  portIndex: number;
+}
+
+export interface BuilderNode {
+  id: string;
+  parentId: string | null;
+  /** Which output port of the parent this node attaches to (0 for linear, 0..N-1 for collector, 0=straight / 1=branch for tee) */
+  parentPort: number;
+  kind: BuilderNodeKind;
+  label: string;
+  water: WaterType;
+  diameter: BuilderDiameter;
+  /** Length in meters (used for 'tube') */
+  lengthM?: number;
+  /** Direction vector key along which this piece extends (or exits, for 'coude' / 'te' branch) */
+  dir: DirKey;
+  /** Secondary branch direction for 'te' */
+  branchDir?: DirKey;
+  /** Secondary reduced diameter for 'coude' or 'te' branch */
+  reducedTo?: BuilderDiameter;
+  /** Finish for 'tube' */
+  finish?: TubeFinish;
+  /** Number of outlet ports (2..8) for 'collecteur' */
+  ways?: number;
+  /** Direction toward which collector outlets exit (perpendicular to end-fed inlet axis) */
+  outletDir?: DirKey;
+  /** Which threaded end the supply enters on ('femelle' => opposite end is 'male', and vice versa) */
+  collectorInletGender?: 'male' | 'femelle';
+  /** Whether collector outlets have integrated shutoff valves */
+  integratedValves?: boolean;
+  /** Start fixture subtype for 'compteur' */
+  startType?: StartFixtureType;
+  /** End fitting / appliance subtype for 'raccord' */
+  terminalType?: TerminalFixtureType;
+  /** Set on the final node of an auto-routed run connecting to a dual-water fixture's waiting inlet */
+  connectsToFixture?: FixtureConnectionRef;
+  /** Free note */
+  note?: string;
+}
+
+export interface BuilderNetwork {
+  name: string;
+  nodes: BuilderNode[];
+}
+
+export interface Vec3Tuple {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface PortPlacement {
+  nodeId: string;
+  portIndex: number;
+  label: string;
+  pos: Vec3Tuple;
+  dir: DirKey;
+  water: WaterType;
+  diameter: BuilderDiameter;
+  occupiedById: string | null;
+  /** 'fixture_target' marks the waiting complementary inlet (EC or EF) of a dual-water appliance */
+  role?: 'outlet' | 'fixture_target';
+  /** Set when another routed pipe terminates into this fixture inlet */
+  connectedById?: string | null;
+}
+
+export interface ComputedPlacement {
+  node: BuilderNode;
+  start: Vec3Tuple;
+  end: Vec3Tuple;
+  inDir: DirKey;
+  outDir: DirKey;
+  ports: PortPlacement[];
+  depth: number;
+}
+
+export interface BuilderBomItem {
+  key: string;
+  category: 'tube' | 'coude' | 'te' | 'collecteur' | 'vanne' | 'raccord';
+  label: string;
+  qty: number;
+  unit: string;
+  diameter?: string;
+  water?: WaterType | 'fc';
+}
+
+export interface BuilderBomSummary {
+  totalMeters: number;
+  tubeCount: number;
+  elbowCount: number;
+  teeCount: number;
+  valveCount: number;
+  collectorCount: number;
+  terminalCount: number;
+  items: BuilderBomItem[];
+}
+
+export const DIR_LABELS: Record<DirKey, string> = {
+  '+x': 'Droite (+X)',
+  '-x': 'Gauche (−X)',
+  '+y': 'Haut (+Y)',
+  '-y': 'Bas (−Y)',
+  '+z': 'Avant (+Z)',
+  '-z': 'Arrière (−Z)',
+};
+
+export const DIR_SHORT: Record<DirKey, string> = {
+  '+x': '→ Droite',
+  '-x': '← Gauche',
+  '+y': '↑ Haut',
+  '-y': '↓ Bas',
+  '+z': '↙ Avant',
+  '-z': '↗ Arrière',
+};
+
+export const DIR_VEC: Record<DirKey, Vec3Tuple> = {
+  '+x': { x: 1, y: 0, z: 0 },
+  '-x': { x: -1, y: 0, z: 0 },
+  '+y': { x: 0, y: 1, z: 0 },
+  '-y': { x: 0, y: -1, z: 0 },
+  '+z': { x: 0, y: 0, z: 1 },
+  '-z': { x: 0, y: 0, z: -1 },
+};
+
+export const DIR_KEYS: DirKey[] = ['+x', '-x', '+y', '-y', '+z', '-z'];
+
+export const BUILDER_DIAMETERS: BuilderDiameter[] = ['16', '20', '25', '26', '32'];
+
+export const START_FIXTURE_LABELS: Record<StartFixtureType, string> = {
+  compteur_f_20_27: 'Compteur d’eau — Femelle 3/4" (20×27)',
+  compteur_f_26_34: 'Compteur d’eau — Femelle 1" (26×34)',
+  pehd_25: 'Arrivée principale PEHD Ø25',
+  pehd_32: 'Arrivée principale PEHD Ø32',
+  chauffe_eau: 'Sortie chauffe-eau / ballon',
+  attente_cuivre: 'Attente tube cuivre existant',
+};
+
+export const TERMINAL_FIXTURE_LABELS: Record<TerminalFixtureType, string> = {
+  raccord_f_15_21: 'Raccord Femelle 1/2" (15×21)',
+  raccord_m_15_21: 'Raccord Mâle 1/2" (15×21)',
+  raccord_f_20_27: 'Raccord Femelle 3/4" (20×27)',
+  applique_cloison: 'Applique cloison creuse (Placo)',
+  wc: 'WC / Réservoir chasse d’eau',
+  lavabo: 'Lavabo / Vasque',
+  evier: 'Évier de cuisine',
+  douche: 'Douche / Mitigeur',
+  baignoire: 'Baignoire',
+  lave_linge: 'Lave-linge',
+  lave_vaisselle: 'Lave-vaisselle',
+  robinet_ext: 'Robinet extérieur / Arrosage',
+  chauffe_eau: 'Chauffe-eau / Ballon ECS',
+  adoucisseur: 'Adoucisseur / Filtre',
+};
+
+export const TERMINAL_DEFAULT_DIAMETER: Record<TerminalFixtureType, BuilderDiameter> = {
+  raccord_f_15_21: '16',
+  raccord_m_15_21: '16',
+  raccord_f_20_27: '20',
+  applique_cloison: '16',
+  wc: '16',
+  lavabo: '16',
+  evier: '16',
+  douche: '16',
+  baignoire: '16',
+  lave_linge: '16',
+  lave_vaisselle: '16',
+  robinet_ext: '16',
+  chauffe_eau: '20',
+  adoucisseur: '26',
+};
+
+export const DUAL_WATER_FIXTURES: TerminalFixtureType[] = [
+  'lavabo',
+  'douche',
+  'baignoire',
+  'evier',
+];
+
+export function isDualWaterFixture(t?: TerminalFixtureType): boolean {
+  return Boolean(t && DUAL_WATER_FIXTURES.includes(t));
+}
+

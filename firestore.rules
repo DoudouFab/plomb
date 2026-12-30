@@ -1,0 +1,174 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global hardened helper primitives
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprint: UserMeta (/users/{userId})
+    // -------------------------------------------------------------------------
+    function isValidUserMeta(data, userId) {
+      return data.keys().hasAll(['ownerId', 'lastProjectId', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'lastProjectId', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && isValidId(data.lastProjectId)
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprint: ProjectDoc (/users/{userId}/projects/{projectId})
+    // -------------------------------------------------------------------------
+    function isValidProjectData(pd) {
+      return pd is map
+        && pd.keys().hasAll(['L', 'C', 'X', 'O', 'ok', 'prefs'])
+        && pd.keys().hasOnly(['L', 'C', 'X', 'O', 'ok', 'prefs'])
+        && pd.L is list
+        && pd.L.size() <= 500
+        && (pd.L.size() == 0 || pd.L[0] is map)
+        && pd.C is list
+        && pd.C.size() <= 100
+        && (pd.C.size() == 0 || pd.C[0] is map)
+        && pd.X is list
+        && pd.X.size() <= 500
+        && (pd.X.size() == 0 || pd.X[0] is map)
+        && pd.O is list
+        && pd.O.size() <= 500
+        && (pd.O.size() == 0 || pd.O[0] is map)
+        && pd.ok is map
+        && pd.ok.size() <= 1000
+        && pd.prefs is map
+        && pd.prefs.size() <= 50;
+    }
+
+    function isValidProjectDoc(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'schemaElements', 'projectData', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'schemaElements', 'projectData', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.schemaElements is list
+        && data.schemaElements.size() <= 1000
+        && (data.schemaElements.size() == 0 || data.schemaElements[0] is map)
+        && isValidProjectData(data.projectData)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{userId} — private pointer to last active project (cross-device resume)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserMeta(incoming(), userId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserMeta(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerId', 'lastProjectId', 'updatedAt'])
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isSignedIn() && isValidId(userId) && isOwner(userId);
+
+      // -----------------------------------------------------------------------
+      // /users/{userId}/projects/{projectId} — saved plumbing projects
+      // -----------------------------------------------------------------------
+      match /projects/{projectId} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(projectId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isSignedIn()
+          && isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(projectId)
+          && isOwner(userId)
+          && isValidProjectDoc(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isSignedIn()
+          && isVerified()
+          && isValidId(userId)
+          && isValidId(projectId)
+          && isOwner(userId)
+          && isValidProjectDoc(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerId',
+              'name',
+              'schemaElements',
+              'projectData',
+              'updatedAt'
+            ])
+          )
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(projectId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}
