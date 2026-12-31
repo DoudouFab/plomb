@@ -561,6 +561,25 @@ export function createBlankNetwork(
   };
 }
 
+/**
+ * Walks upward from a node to inherit the nearest previous tube's finish ('nu' | 'gaine' | 'isole').
+ */
+export function findUpstreamTubeFinish(
+  network: BuilderNetwork,
+  nodeId: string
+): TubeFinish | null {
+  const byId = new Map<string, BuilderNode>();
+  network.nodes.forEach((n) => byId.set(n.id, n));
+  let cur: BuilderNode | undefined = byId.get(nodeId);
+  let guard = 0;
+  while (cur && guard < 100) {
+    if (cur.kind === 'tube' && cur.finish) return cur.finish;
+    cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    guard++;
+  }
+  return null;
+}
+
 export function loadBuilderNetwork(): BuilderNetwork {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_BUILDER3D);
@@ -569,9 +588,62 @@ export function loadBuilderNetwork(): BuilderNetwork {
     if (!parsed || !Array.isArray(parsed.nodes) || parsed.nodes.length === 0) {
       return createStarterNetwork();
     }
+    let nodes = parsed.nodes as BuilderNode[];
+
+    // Migrate old cached starter chauffe-eau hot outlet that used to exit upward (+y) through the tank top
+    const ceNode = nodes.find((n) => n.id === 'n-ce1' && n.terminalType === 'chauffe_eau');
+    const oldEcTube = nodes.find(
+      (n) => n.id === 'n-ec-t1' && n.parentId === 'n-ce1' && n.dir === '+y'
+    );
+    if (ceNode && oldEcTube) {
+      const hasColEc = nodes.some((n) => n.id === 'n-col-ec');
+      const hasElbowEc = nodes.some((n) => n.id === 'n-ec-c1');
+      nodes = nodes.map((n) => {
+        if (n.id === 'n-ec-t1') {
+          return {
+            ...n,
+            label: 'Descente EC sous ballon',
+            dir: '-y',
+            lengthM: 0.45,
+          };
+        }
+        if (n.id === 'n-col-ec' && !hasElbowEc) {
+          return { ...n, parentId: 'n-ec-t2', dir: '+x' };
+        }
+        return n;
+      });
+      if (hasColEc && !hasElbowEc) {
+        nodes.push(
+          {
+            id: 'n-ec-c1',
+            parentId: 'n-ec-t1',
+            parentPort: 0,
+            kind: 'coude',
+            label: 'Coude 90° droite',
+            water: 'c',
+            diameter: '20',
+            dir: '+x',
+            elbowAngleDeg: 90,
+          },
+          {
+            id: 'n-ec-t2',
+            parentId: 'n-ec-c1',
+            parentPort: 0,
+            kind: 'tube',
+            label: 'Vers collecteur EC',
+            water: 'c',
+            diameter: '20',
+            lengthM: 0.65,
+            dir: '+x',
+            finish: 'isole',
+          }
+        );
+      }
+    }
+
     return {
       name: typeof parsed.name === 'string' && parsed.name ? parsed.name : 'Réseau 3D',
-      nodes: parsed.nodes,
+      nodes,
     };
   } catch {
     return createStarterNetwork();

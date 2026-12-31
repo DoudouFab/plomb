@@ -40,6 +40,7 @@ import {
   createBlankNetwork,
   createStarterNetwork,
   elbowOutVecFromAngle,
+  findUpstreamTubeFinish,
   formatElbowAngleShort,
   getBreadcrumbPath,
   getDescendantIds,
@@ -132,21 +133,28 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     [network.nodes, selectedNodeId]
   );
 
-  // Sync smart defaults when activePort changes
+  // Sync smart defaults when switching active port — keep the exact same tube (EF/EC, Ø, finish, direction) as upstream
+  const activePortIdentity = activePort ? `${activePort.nodeId}:${activePort.portIndex}` : '';
+  const lastSyncedPortRef = useRef<string>('');
   useEffect(() => {
     if (!activePort) return;
-    setWaterType(activePort.water);
-    setTubeDia(activePort.diameter);
-    const validPerp = perpendicularDirs(activePort.dir);
-    if (addKind === 'coude' || addKind === 'te') {
-      if (!validPerp.includes(nextDir)) setNextDir(validPerp[0]);
-    } else {
+    const portChanged = lastSyncedPortRef.current !== activePortIdentity;
+    if (portChanged) {
+      lastSyncedPortRef.current = activePortIdentity;
+      setWaterType(activePort.water);
+      setTubeDia(activePort.diameter);
+      const prevFinish = findUpstreamTubeFinish(network, activePort.nodeId);
+      if (prevFinish) setTubeFinish(prevFinish);
       setNextDir(activePort.dir);
+    }
+    const validPerp = perpendicularDirs(activePort.dir);
+    if ((addKind === 'coude' || addKind === 'te') && !validPerp.includes(nextDir)) {
+      setNextDir(validPerp[0]);
     }
     if (!validPerp.includes(colOutletDir)) {
       setColOutletDir(resolveCollectorOutletDir(activePort.dir));
     }
-  }, [activePort, addKind]);
+  }, [activePortIdentity, addKind]);
 
   // Pick handler invoked from 3D raycast
   onPickRef.current = (nodeId, portKey) => {
