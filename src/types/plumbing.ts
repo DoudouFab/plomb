@@ -214,7 +214,7 @@ export interface SelectionRef {
 }
 
 export const REFERENCE_PHOTO_URL =
-  '/assets/aistudio/fb879f3f-3c02-4eee-9784-f2e1e9b234ce_ca835166.jpg';
+  './assets/aistudio/fb879f3f-3c02-4eee-9784-f2e1e9b234ce_ca835166.jpg';
 
 export const HAND_DRAWN_TALLY: Record<number, number> = {
   2: 4,

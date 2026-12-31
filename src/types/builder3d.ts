@@ -55,6 +55,8 @@ export interface BuilderNode {
   lengthM?: number;
   /** Direction vector key along which this piece extends (or exits, for 'coude' / 'te' branch) */
   dir: DirKey;
+  /** Roll orientation in degrees (0..359) around the incoming pipe axis for 'coude' (0=Haut, 90=Droite, 180=Bas, 270=Gauche) */
+  elbowAngleDeg?: number;
   /** Secondary branch direction for 'te' */
   branchDir?: DirKey;
   /** Secondary reduced diameter for 'coude' or 'te' branch */
@@ -73,6 +75,8 @@ export interface BuilderNode {
   startType?: StartFixtureType;
   /** End fitting / appliance subtype for 'raccord' */
   terminalType?: TerminalFixtureType;
+  /** Render chrome wall-mounted Schell stop valves on the same wall plane (default true for lavabo/evier) */
+  wallSchell?: boolean;
   /** Set on the final node of an auto-routed run connecting to a dual-water fixture's waiting inlet */
   connectsToFixture?: FixtureConnectionRef;
   /** Free note */
@@ -96,6 +100,8 @@ export interface PortPlacement {
   label: string;
   pos: Vec3Tuple;
   dir: DirKey;
+  /** Exact 3D unit exit direction (used when following an angled elbow orientation in °) */
+  dirVec?: Vec3Tuple;
   water: WaterType;
   diameter: BuilderDiameter;
   occupiedById: string | null;
@@ -111,6 +117,8 @@ export interface ComputedPlacement {
   end: Vec3Tuple;
   inDir: DirKey;
   outDir: DirKey;
+  inVec?: Vec3Tuple;
+  outVec?: Vec3Tuple;
   ports: PortPlacement[];
   depth: number;
 }

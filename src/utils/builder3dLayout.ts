@@ -49,6 +49,97 @@ function addVec(a: Vec3Tuple, dir: DirKey, dist: number): Vec3Tuple {
   };
 }
 
+export function normalizeVec(v: Vec3Tuple): Vec3Tuple {
+  const len = Math.hypot(v.x, v.y, v.z);
+  if (len < 1e-6) return { x: 1, y: 0, z: 0 };
+  return { x: v.x / len, y: v.y / len, z: v.z / len };
+}
+
+export function addVecDir(a: Vec3Tuple, dirVec: Vec3Tuple, dist: number): Vec3Tuple {
+  return {
+    x: a.x + dirVec.x * dist,
+    y: a.y + dirVec.y * dist,
+    z: a.z + dirVec.z * dist,
+  };
+}
+
+function crossVec(a: Vec3Tuple, b: Vec3Tuple): Vec3Tuple {
+  return {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  };
+}
+
+function dotVec(a: Vec3Tuple, b: Vec3Tuple): number {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+export function normalizeAngleDeg(deg: number): number {
+  const n = Math.round(deg) % 360;
+  return n < 0 ? n + 360 : n;
+}
+
+export function nearestDirKey(v: Vec3Tuple): DirKey {
+  const ax = Math.abs(v.x);
+  const ay = Math.abs(v.y);
+  const az = Math.abs(v.z);
+  if (ax >= ay && ax >= az) return v.x >= 0 ? '+x' : '-x';
+  if (ay >= ax && ay >= az) return v.y >= 0 ? '+y' : '-y';
+  return v.z >= 0 ? '+z' : '-z';
+}
+
+/**
+ * Orthonormal clock-face frame perpendicular to any incoming unit flow vector:
+ * - Horizontal pipe: 0° = ↑ Haut (+Y), 90° = → Droite, 180° = ↓ Bas (−Y), 270° = ← Gauche
+ * - Vertical pipe:   0° = Avant (+Z), 90° = Droite (+X), 180° = Arrière (−Z), 270° = Gauche (−X)
+ */
+export function getElbowFrame(inVec: Vec3Tuple): { up: Vec3Tuple; right: Vec3Tuple; isVertical: boolean } {
+  const f = normalizeVec(inVec);
+  if (Math.abs(f.y) > 0.9) {
+    return {
+      up: { x: 0, y: 0, z: 1 },
+      right: { x: 1, y: 0, z: 0 },
+      isVertical: true,
+    };
+  }
+  const worldUp = { x: 0, y: 1, z: 0 };
+  const right = normalizeVec(crossVec(f, worldUp));
+  const up = normalizeVec(crossVec(right, f));
+  return { up, right, isVertical: false };
+}
+
+export function elbowOutVecFromAngle(inVec: Vec3Tuple, angleDeg: number): Vec3Tuple {
+  const { up, right } = getElbowFrame(inVec);
+  const rad = (normalizeAngleDeg(angleDeg) * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  return normalizeVec({
+    x: up.x * c + right.x * s,
+    y: up.y * c + right.y * s,
+    z: up.z * c + right.z * s,
+  });
+}
+
+export function angleFromDirKey(inVec: Vec3Tuple, targetDir: DirKey): number {
+  const { up, right } = getElbowFrame(inVec);
+  const tv = DIR_VEC[targetDir];
+  const cy = dotVec(tv, up);
+  const sx = dotVec(tv, right);
+  if (Math.abs(cy) < 1e-4 && Math.abs(sx) < 1e-4) return 0;
+  return normalizeAngleDeg((Math.atan2(sx, cy) * 180) / Math.PI);
+}
+
+export function formatElbowAngleShort(angleDeg: number, inVec?: Vec3Tuple): string {
+  const a = normalizeAngleDeg(angleDeg);
+  const isVert = inVec ? Math.abs(inVec.y) > 0.9 : false;
+  if (a === 0) return isVert ? '0° (↙ Avant)' : '0° (↑ Haut)';
+  if (a === 90) return '90° (→ Droite)';
+  if (a === 180) return isVert ? '180° (↗ Arrière)' : '180° (↓ Bas)';
+  if (a === 270) return '270° (← Gauche)';
+  return `${a}°`;
+}
+
 export function oppositeDir(d: DirKey): DirKey {
   switch (d) {
     case '+x': return '-x';
@@ -146,6 +237,7 @@ export interface ChauffeEauGeometry {
   tankCenter: Vec3Tuple;
   tankRadius: number;
   tankHeight: number;
+  coldBottomPos: Vec3Tuple;
   hotPos: Vec3Tuple;
   hotDir: DirKey;
   sideDir: DirKey;
@@ -153,56 +245,63 @@ export interface ChauffeEauGeometry {
 }
 
 /**
- * Shared 3D geometry definition for a French water heater (cumulus / ballon ECS)
- * so both the layout solver ports and the Three.js mesh nipples match identically.
+ * Shared 3D geometry definition for a French vertical water heater (cumulus / ballon ECS):
+ * BOTH the cold inlet (EF, bleu) AND the hot outlet (EC, rouge) are strictly UNDERNEATH the tank.
  */
 export function computeChauffeEauGeometry(start: Vec3Tuple, inDir: DirKey): ChauffeEauGeometry {
   const tankRadius = 0.21;
   const tankHeight = 0.62;
+  const spacing = 0.24;
   const isVerticalFeed = inDir === '+y' || inDir === '-y';
 
   if (isVerticalFeed) {
-    const sign = inDir === '+y' ? 1 : -1;
     const sideDir: DirKey = '+x';
-    const spacing = 0.26;
-    const tankCenter: Vec3Tuple = {
-      x: start.x + spacing / 2,
-      y: start.y + sign * (0.14 + tankHeight / 2),
-      z: start.z,
-    };
+    const coldBottomPos: Vec3Tuple = { ...start };
     const hotPos: Vec3Tuple = {
       x: start.x + spacing,
       y: start.y,
+      z: start.z,
+    };
+    const tankCenter: Vec3Tuple = {
+      x: start.x + spacing / 2,
+      y: start.y + 0.16 + tankHeight / 2,
       z: start.z,
     };
     return {
       tankCenter,
       tankRadius,
       tankHeight,
+      coldBottomPos,
       hotPos,
-      hotDir: oppositeDir(inDir),
+      hotDir: '-y',
       sideDir,
       isVerticalFeed: true,
     };
   }
 
-  // Horizontal feed: cold enters low on the side, upright cylinder tank, hot exits straight UP (+Y)
-  const tankCenter: Vec3Tuple = {
-    ...addVec(start, inDir, 0.28),
-    y: start.y + 0.25,
-  };
+  // Horizontal feed: pipe arrives beneath tank bottom, turns up into EF nipple;
+  // hot outlet (EC) exits straight DOWN (-Y) right beside it under the same bottom dome!
+  const sideDir = getDualFixtureOffsetDir(inDir);
+  const vSide = DIR_VEC[sideDir];
+  const coldBottomPos = addVec(start, inDir, 0.2);
   const hotPos: Vec3Tuple = {
-    x: tankCenter.x,
-    y: tankCenter.y + tankHeight / 2 + 0.14,
-    z: tankCenter.z,
+    x: coldBottomPos.x + vSide.x * spacing,
+    y: start.y,
+    z: coldBottomPos.z + vSide.z * spacing,
+  };
+  const tankCenter: Vec3Tuple = {
+    x: coldBottomPos.x + vSide.x * (spacing / 2),
+    y: start.y + 0.16 + tankHeight / 2,
+    z: coldBottomPos.z + vSide.z * (spacing / 2),
   };
   return {
     tankCenter,
     tankRadius,
     tankHeight,
+    coldBottomPos,
     hotPos,
-    hotDir: '+y',
-    sideDir: getDualFixtureOffsetDir(inDir),
+    hotDir: '-y',
+    sideDir,
     isVerticalFeed: false,
   };
 }
@@ -391,22 +490,45 @@ export function createStarterNetwork(): BuilderNetwork {
         parentId: 'n-ce1',
         parentPort: 0,
         kind: 'tube',
-        label: 'Départ EC vers collecteur',
+        label: 'Descente EC sous ballon',
         water: 'c',
         diameter: '20',
-        lengthM: 0.9,
-        dir: '+y',
+        lengthM: 0.45,
+        dir: '-y',
+        finish: 'isole',
+      },
+      {
+        id: 'n-ec-c1',
+        parentId: 'n-ec-t1',
+        parentPort: 0,
+        kind: 'coude',
+        label: 'Coude 90° droite',
+        water: 'c',
+        diameter: '20',
+        dir: '+x',
+        elbowAngleDeg: 90,
+      },
+      {
+        id: 'n-ec-t2',
+        parentId: 'n-ec-c1',
+        parentPort: 0,
+        kind: 'tube',
+        label: 'Vers collecteur EC',
+        water: 'c',
+        diameter: '20',
+        lengthM: 0.65,
+        dir: '+x',
         finish: 'isole',
       },
       {
         id: 'n-col-ec',
-        parentId: 'n-ec-t1',
+        parentId: 'n-ec-t2',
         parentPort: 0,
         kind: 'collecteur',
         label: 'Collecteur EC 3 voies',
         water: 'c',
         diameter: '20',
-        dir: '+y',
+        dir: '+x',
         outletDir: '+z',
         collectorInletGender: 'femelle',
         ways: 3,
@@ -506,14 +628,18 @@ export function computeBuilderLayout(network: BuilderNetwork): {
     node: BuilderNode,
     start: Vec3Tuple,
     inDir: DirKey,
-    depth: number
+    depth: number,
+    inVecParam?: Vec3Tuple
   ) => {
+    const inVec = inVecParam ? normalizeVec(inVecParam) : DIR_VEC[inDir];
     let end: Vec3Tuple = start;
     let outDir: DirKey = node.dir || inDir;
+    let outVec: Vec3Tuple = DIR_VEC[outDir];
     const ports: PortPlacement[] = [];
 
     if (node.kind === 'compteur') {
       outDir = node.dir || '+x';
+      outVec = DIR_VEC[outDir];
       end = addVec(start, outDir, FITTING_LENGTH.compteur);
       const child = childrenByParentPort.get(`${node.id}:0`) || null;
       ports.push({
@@ -522,14 +648,23 @@ export function computeBuilderLayout(network: BuilderNetwork): {
         label: 'Sortie',
         pos: end,
         dir: outDir,
+        dirVec: outVec,
         water: node.water,
         diameter: node.diameter,
         occupiedById: child?.id ?? null,
       });
     } else if (node.kind === 'tube') {
       const len = Math.max(0.02, Math.min(40, Number(node.lengthM) || 1));
-      outDir = node.dir || inDir;
-      end = addVec(start, outDir, len);
+      // Follow exact angled parent vector if parent was a rotated elbow and tube continues straight
+      const followAngled = Boolean(inVecParam) && node.dir === inDir;
+      if (followAngled) {
+        outVec = inVec;
+        outDir = nearestDirKey(outVec);
+      } else {
+        outDir = node.dir || inDir;
+        outVec = DIR_VEC[outDir];
+      }
+      end = addVecDir(start, outVec, len);
       const child = childrenByParentPort.get(`${node.id}:0`) || null;
       ports.push({
         nodeId: node.id,
@@ -537,33 +672,41 @@ export function computeBuilderLayout(network: BuilderNetwork): {
         label: 'Bout du tube',
         pos: end,
         dir: outDir,
+        dirVec: outVec,
         water: node.water,
         diameter: node.diameter,
         occupiedById: child?.id ?? null,
       });
     } else if (node.kind === 'coude') {
-      const pivot = addVec(start, inDir, FITTING_LENGTH.coudeArm);
+      const pivot = addVecDir(start, inVec, FITTING_LENGTH.coudeArm);
       const safeOut =
         node.dir && node.dir !== inDir && node.dir !== oppositeDir(inDir)
           ? node.dir
           : perpendicularDirs(inDir)[0];
-      outDir = safeOut;
-      end = addVec(pivot, outDir, FITTING_LENGTH.coudeArm);
+      const angleDeg =
+        typeof node.elbowAngleDeg === 'number' && Number.isFinite(node.elbowAngleDeg)
+          ? normalizeAngleDeg(node.elbowAngleDeg)
+          : angleFromDirKey(inVec, safeOut);
+      outVec = elbowOutVecFromAngle(inVec, angleDeg);
+      outDir = nearestDirKey(outVec);
+      end = addVecDir(pivot, outVec, FITTING_LENGTH.coudeArm);
       const child = childrenByParentPort.get(`${node.id}:0`) || null;
       ports.push({
         nodeId: node.id,
         portIndex: 0,
-        label: 'Sortie coude',
+        label: `Sortie ${formatElbowAngleShort(angleDeg, inVec)}`,
         pos: end,
         dir: outDir,
+        dirVec: outVec,
         water: node.water,
         diameter: node.reducedTo || node.diameter,
         occupiedById: child?.id ?? null,
       });
     } else if (node.kind === 'te') {
-      const center = addVec(start, inDir, FITTING_LENGTH.teArm);
+      const center = addVecDir(start, inVec, FITTING_LENGTH.teArm);
       outDir = inDir;
-      end = addVec(center, inDir, FITTING_LENGTH.teArm);
+      outVec = inVec;
+      end = addVecDir(center, inVec, FITTING_LENGTH.teArm);
       const safeBranch =
         node.branchDir &&
         node.branchDir !== inDir &&
@@ -580,6 +723,7 @@ export function computeBuilderLayout(network: BuilderNetwork): {
         label: 'Passage droit',
         pos: end,
         dir: inDir,
+        dirVec: inVec,
         water: node.water,
         diameter: node.diameter,
         occupiedById: child0?.id ?? null,
@@ -590,13 +734,15 @@ export function computeBuilderLayout(network: BuilderNetwork): {
         label: `Piquage ${node.reducedTo ? `Ø${node.reducedTo}` : `Ø${node.diameter}`}`,
         pos: branchEnd,
         dir: safeBranch,
+        dirVec: DIR_VEC[safeBranch],
         water: node.water,
         diameter: node.reducedTo || node.diameter,
         occupiedById: child1?.id ?? null,
       });
     } else if (node.kind === 'vanne') {
       outDir = inDir;
-      end = addVec(start, inDir, FITTING_LENGTH.vanne);
+      outVec = inVec;
+      end = addVecDir(start, inVec, FITTING_LENGTH.vanne);
       const child = childrenByParentPort.get(`${node.id}:0`) || null;
       ports.push({
         nodeId: node.id,
@@ -604,6 +750,7 @@ export function computeBuilderLayout(network: BuilderNetwork): {
         label: 'Sortie vanne',
         pos: end,
         dir: outDir,
+        dirVec: outVec,
         water: node.water,
         diameter: node.diameter,
         occupiedById: child?.id ?? null,
@@ -697,6 +844,8 @@ export function computeBuilderLayout(network: BuilderNetwork): {
       end,
       inDir,
       outDir,
+      inVec,
+      outVec,
       ports,
       depth,
     };
@@ -718,7 +867,7 @@ export function computeBuilderLayout(network: BuilderNetwork): {
       } else {
         const childNode = nodeById.get(p.occupiedById);
         if (childNode) {
-          placeNode(childNode, p.pos, p.dir, depth + 1);
+          placeNode(childNode, p.pos, p.dir, depth + 1, p.dirVec);
         }
       }
     }
@@ -1501,10 +1650,13 @@ export function projectBuilderToSchema(
       if (isCE && pl.ports[0]) {
         elements.push({ t: 'p', c: 'c', p: [p0, to2d(pl.ports[0].pos)] });
       }
-      if (isDual && pl.ports[1]) {
-        const pSecond = to2d(pl.ports[1].pos);
-        // Subtle marker link showing the dual EF/EC connection point on the fixture
-        elements.push({ t: 'p', c: pl.ports[1].water, p: [p1, pSecond] });
+      if (isDual) {
+        const secondPort = pl.ports.find((p) => p.role === 'fixture_target');
+        if (secondPort) {
+          const pSecond = to2d(secondPort.pos);
+          // Subtle marker link showing the dual EF/EC connection point on the fixture
+          elements.push({ t: 'p', c: secondPort.water, p: [p1, pSecond] });
+        }
       }
       outlets.push({
         id: `b3d-o-${n.id}`,

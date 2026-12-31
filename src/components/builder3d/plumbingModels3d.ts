@@ -4,6 +4,7 @@ import {
   DIR_VEC,
   DirKey,
   PortPlacement,
+  Vec3Tuple,
   isDualWaterFixture,
 } from '../../types/builder3d';
 import {
@@ -23,9 +24,24 @@ export function dirToVec(d: DirKey): THREE.Vector3 {
   return new THREE.Vector3(v.x, v.y, v.z);
 }
 
-export function quatFromDir(d: DirKey): THREE.Quaternion {
-  _tmpDir.copy(dirToVec(d)).normalize();
+export function toThreeVec(v: Vec3Tuple | undefined, fallback: DirKey): THREE.Vector3 {
+  if (v) return new THREE.Vector3(v.x, v.y, v.z).normalize();
+  return dirToVec(fallback);
+}
+
+export function quatFromVec(v: Vec3Tuple): THREE.Quaternion {
+  _tmpDir.set(v.x, v.y, v.z);
+  if (_tmpDir.lengthSq() < 1e-8) return new THREE.Quaternion();
+  _tmpDir.normalize();
+  // Guard exact anti-parallel (0, -1, 0) so quaternion never produces NaN
+  if (_tmpDir.y < -0.9999) {
+    return new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+  }
   return new THREE.Quaternion().setFromUnitVectors(_up, _tmpDir);
+}
+
+export function quatFromDir(d: DirKey): THREE.Quaternion {
+  return quatFromVec(DIR_VEC[d]);
 }
 
 function createMeterDialTexture(): THREE.CanvasTexture {
@@ -481,7 +497,9 @@ export function buildPlacementMesh(
     addCrimpCollar(local, r, 0.032, mats);
     addCrimpCollar(local, r, len - 0.032, mats);
 
-    local.quaternion.copy(quatFromDir(outDir));
+    local.quaternion.copy(
+      placement.outVec ? quatFromVec(placement.outVec) : quatFromDir(outDir)
+    );
     group.position.set(start.x, start.y, start.z);
     group.add(local);
     tagNode(group, node.id);
@@ -490,9 +508,11 @@ export function buildPlacementMesh(
 
   if (node.kind === 'coude') {
     const arm = FITTING_LENGTH.coudeArm;
+    const uIn = toThreeVec(placement.inVec, inDir);
+    const uOut = toThreeVec(placement.outVec, outDir);
     const p0 = new THREE.Vector3(0, 0, 0);
-    const vIn = dirToVec(inDir).multiplyScalar(arm);
-    const vOut = dirToVec(outDir).multiplyScalar(arm);
+    const vIn = uIn.clone().multiplyScalar(arm);
+    const vOut = uOut.clone().multiplyScalar(arm);
     const p1 = vIn.clone();
     const p2 = vIn.clone().add(vOut);
 
@@ -504,14 +524,14 @@ export function buildPlacementMesh(
     // End stainless crimp collars aligned to incoming and outgoing axes
     const cIn = new THREE.Group();
     addCrimpCollar(cIn, r, 0.03, mats);
-    cIn.quaternion.copy(quatFromDir(inDir));
+    cIn.quaternion.copy(quatFromVec({ x: uIn.x, y: uIn.y, z: uIn.z }));
     group.add(cIn);
 
     const rOut = node.reducedTo ? radiusForDiameter(node.reducedTo) : r;
     const cOut = new THREE.Group();
     addCrimpCollar(cOut, rOut, 0.03, mats);
-    cOut.quaternion.copy(quatFromDir(outDir));
-    cOut.position.copy(p2).add(dirToVec(outDir).multiplyScalar(-0.06));
+    cOut.quaternion.copy(quatFromVec({ x: uOut.x, y: uOut.y, z: uOut.z }));
+    cOut.position.copy(p2).add(uOut.clone().multiplyScalar(-0.06));
     group.add(cOut);
 
     // Brass center reinforce bead
@@ -529,7 +549,8 @@ export function buildPlacementMesh(
 
   if (node.kind === 'te') {
     const arm = FITTING_LENGTH.teArm;
-    const center = dirToVec(inDir).multiplyScalar(arm);
+    const uIn = toThreeVec(placement.inVec, inDir);
+    const center = uIn.clone().multiplyScalar(arm);
     const branchDir = placement.ports[1]?.dir || '+y';
     const rBranch = node.reducedTo ? radiusForDiameter(node.reducedTo) : r;
 
@@ -543,7 +564,7 @@ export function buildPlacementMesh(
     run.add(body);
     addCrimpCollar(run, r, 0.032, mats);
     addCrimpCollar(run, r, arm * 2 - 0.032, mats);
-    run.quaternion.copy(quatFromDir(inDir));
+    run.quaternion.copy(quatFromVec({ x: uIn.x, y: uIn.y, z: uIn.z }));
     group.add(run);
 
     // Center reinforced boss
@@ -603,7 +624,9 @@ export function buildPlacementMesh(
     lever.position.set(0, len / 2 + 0.055, r * 1.1 + 0.075);
     local.add(lever);
 
-    local.quaternion.copy(quatFromDir(outDir));
+    local.quaternion.copy(
+      placement.outVec ? quatFromVec(placement.outVec) : quatFromDir(outDir)
+    );
     group.position.set(start.x, start.y, start.z);
     group.add(local);
     tagNode(group, node.id);
@@ -751,7 +774,7 @@ export function buildPlacementMesh(
   // 'raccord' terminal fitting / stylized architectural fixture
   const tt = node.terminalType || 'raccord_f_15_21';
 
-  // Special case 1: French cumulus water heater with mandatory EF inlet (blue) & EC outlet (red)
+  // Special case 1: French vertical cumulus water heater — BOTH EF inlet & EC outlet UNDERNEATH the tank
   if (tt === 'chauffe_eau') {
     const geom = computeChauffeEauGeometry(start, inDir);
     const localCenter = new THREE.Vector3(
@@ -759,32 +782,81 @@ export function buildPlacementMesh(
       geom.tankCenter.y - start.y,
       geom.tankCenter.z - start.z
     );
+    const localColdBottom = new THREE.Vector3(
+      geom.coldBottomPos.x - start.x,
+      geom.coldBottomPos.y - start.y,
+      geom.coldBottomPos.z - start.z
+    );
     const localHot = new THREE.Vector3(
       geom.hotPos.x - start.x,
       geom.hotPos.y - start.y,
       geom.hotPos.z - start.z
     );
 
-    // Cold inlet union (blue collar + brass hex nut + miniature safety group)
+    // If fed horizontally, short brass elbow run leads underneath the tank bottom to the EF nipple
+    if (!geom.isVerticalFeed) {
+      const horizLen = localColdBottom.length();
+      const feedRun = new THREE.Group();
+      const feedCyl = new THREE.Mesh(
+        new THREE.CylinderGeometry(r * 0.95, r * 0.95, horizLen, 14),
+        accentMat || mats.brass
+      );
+      feedCyl.position.y = horizLen / 2;
+      feedRun.add(feedCyl);
+      feedRun.quaternion.copy(quatFromDir(inDir));
+      group.add(feedRun);
+    }
+
+    // Cold inlet riser UNDER the tank (blue collar + brass hex nut + miniature groupe de sécurité)
     const coldStub = new THREE.Group();
+    const riseLen = 0.22;
     const coldPipe = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.15, r * 1.15, 0.14, 14),
+      new THREE.CylinderGeometry(r * 1.15, r * 1.15, riseLen, 14),
       accentMat || mats.brass
     );
-    coldPipe.position.y = 0.07;
+    coldPipe.position.y = riseLen / 2;
     coldStub.add(coldPipe);
-    addHexNut(coldStub, r * 1.25, 0.04, 0.055, mats.brassDark);
+    addHexNut(coldStub, r * 1.28, 0.04, 0.05, mats.brassDark);
+    addHexNut(coldStub, r * 1.28, 0.04, riseLen - 0.04, mats.brassDark);
     const coldRing = new THREE.Mesh(
-      new THREE.TorusGeometry(r * 1.28, 0.011, 8, 18),
+      new THREE.TorusGeometry(r * 1.32, 0.011, 8, 18),
       mats.valveBlue
     );
     coldRing.rotation.x = Math.PI / 2;
-    coldRing.position.y = 0.095;
+    coldRing.position.y = 0.1;
     coldStub.add(coldRing);
-    coldStub.quaternion.copy(quatFromDir(inDir));
+    // Miniature safety group discharge knob
+    const sgKnob = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.022, 0.022, 0.055, 10),
+      mats.valveBlue
+    );
+    sgKnob.rotation.z = Math.PI / 2;
+    sgKnob.position.set(-0.055, 0.06, 0);
+    coldStub.add(sgKnob);
+    coldStub.position.copy(localColdBottom);
     group.add(coldStub);
 
-    // Main white enameled vertical tank
+    // Hot outlet riser UNDER the tank (red collar + brass hex nut) landing EXACTLY at localHot
+    const hotStub = new THREE.Group();
+    const hotPipe = new THREE.Mesh(
+      new THREE.CylinderGeometry(r * 1.15, r * 1.15, riseLen, 14),
+      accentMat || mats.brass
+    );
+    hotPipe.position.y = riseLen / 2;
+    hotStub.add(hotPipe);
+    addHexNut(hotStub, r * 1.28, 0.04, 0.05, mats.brassDark);
+    addHexNut(hotStub, r * 1.28, 0.04, riseLen - 0.04, mats.brassDark);
+    const hotRing = new THREE.Mesh(
+      new THREE.TorusGeometry(r * 1.32, 0.011, 8, 18),
+      mats.valveRed
+    );
+    hotRing.rotation.x = Math.PI / 2;
+    hotRing.position.y = 0.1;
+    hotStub.add(hotRing);
+    hotStub.position.copy(localHot);
+    group.add(hotStub);
+
+    // Main white enameled vertical tank sitting ABOVE both bottom connections
     const tank = new THREE.Mesh(
       new THREE.CylinderGeometry(geom.tankRadius, geom.tankRadius, geom.tankHeight, 24),
       accentMat || mats.ceramic
@@ -797,7 +869,7 @@ export function buildPlacementMesh(
       accentMat || mats.ceramic
     );
     topCap.position.set(localCenter.x, localCenter.y + geom.tankHeight / 2, localCenter.z);
-    topCap.scale.set(1, 0.35, 1);
+    topCap.scale.set(1, 0.32, 1);
     group.add(topCap);
 
     const botCap = new THREE.Mesh(
@@ -805,104 +877,86 @@ export function buildPlacementMesh(
       mats.steel
     );
     botCap.position.set(localCenter.x, localCenter.y - geom.tankHeight / 2, localCenter.z);
-    botCap.scale.set(1, 0.3, 1);
+    botCap.scale.set(1, 0.28, 1);
     group.add(botCap);
 
     const band = new THREE.Mesh(
-      new THREE.CylinderGeometry(geom.tankRadius + 0.006, geom.tankRadius + 0.006, 0.05, 24),
+      new THREE.CylinderGeometry(geom.tankRadius + 0.006, geom.tankRadius + 0.006, 0.045, 24),
       mats.steel
     );
     band.position.set(localCenter.x, localCenter.y + 0.08, localCenter.z);
     group.add(band);
-
-    // Horizontal feed connector into tank lower side
-    if (!geom.isVerticalFeed) {
-      const sideArm = new THREE.Group();
-      const armLen = 0.22;
-      const armMesh = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 0.9, r * 0.9, armLen, 12),
-        mats.brass
-      );
-      armMesh.position.y = armLen / 2;
-      sideArm.add(armMesh);
-      sideArm.quaternion.copy(quatFromDir(inDir));
-      group.add(sideArm);
-    }
-
-    // Hot outlet union (red collar + brass hex nut) landing EXACTLY at localHot
-    const hotStub = new THREE.Group();
-    const hotLen = 0.14;
-    const hotPipe = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.15, r * 1.15, hotLen, 14),
-      accentMat || mats.brass
-    );
-    hotPipe.position.y = -hotLen / 2;
-    hotStub.add(hotPipe);
-    addHexNut(hotStub, r * 1.25, 0.04, -0.055, mats.brassDark);
-    const hotRing = new THREE.Mesh(
-      new THREE.TorusGeometry(r * 1.28, 0.011, 8, 18),
-      mats.valveRed
-    );
-    hotRing.rotation.x = Math.PI / 2;
-    hotRing.position.y = -0.095;
-    hotStub.add(hotRing);
-    hotStub.quaternion.copy(quatFromDir(geom.hotDir));
-    hotStub.position.copy(localHot);
-    group.add(hotStub);
 
     group.position.set(start.x, start.y, start.z);
     tagNode(group, node.id);
     return group;
   }
 
-  // Special case 2: Dual-water appliances (lavabo, douche, baignoire, evier) => 1 chaud + 1 froid
+  // Special case 2: Dual-water appliances (lavabo, evier, douche, baignoire) => 1 chaud + 1 froid on the SAME wall plane
   if (isDualWaterFixture(tt)) {
     const sideDir = getDualFixtureOffsetDir(inDir);
     const spacing = dualFixtureSpacing(tt);
     const vSide = dirToVec(sideDir);
     const firstRingMat = node.water === 'c' ? mats.valveRed : mats.valveBlue;
     const secondRingMat = node.water === 'c' ? mats.valveBlue : mats.valveRed;
+    const isSchell = (tt === 'lavabo' || tt === 'evier') && node.wallSchell !== false;
 
-    // Primary connected inlet coupling (at start)
-    const c1 = new THREE.Group();
-    const nut1 = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.15, r * 1.15, 0.11, 14),
-      accentMat || mats.brass
-    );
-    nut1.position.y = 0.055;
-    c1.add(nut1);
-    addHexNut(c1, r * 1.2, 0.04, 0.075, mats.brassDark);
-    const ring1 = new THREE.Mesh(
-      new THREE.TorusGeometry(r * 1.25, 0.01, 8, 16),
-      firstRingMat
-    );
-    ring1.rotation.x = Math.PI / 2;
-    ring1.position.y = 0.035;
-    c1.add(ring1);
-    c1.quaternion.copy(quatFromDir(inDir));
-    group.add(c1);
+    const addWallInlet = (offsetDist: number, ringMat: THREE.Material) => {
+      const inletG = new THREE.Group();
+      // Chrome wall rosace flush against the wall plane (both EF & EC on the exact same plane!)
+      const rosace = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.036, 0.038, 0.012, 18),
+        mats.steel
+      );
+      rosace.position.y = 0.018;
+      inletG.add(rosace);
 
-    // Secondary complementary inlet coupling (offset 100mm or 150mm entraxe)
-    const c2 = new THREE.Group();
-    const nut2 = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.15, r * 1.15, 0.11, 14),
-      accentMat || mats.brass
-    );
-    nut2.position.y = 0.055;
-    c2.add(nut2);
-    addHexNut(c2, r * 1.2, 0.04, 0.075, mats.brassDark);
-    const ring2 = new THREE.Mesh(
-      new THREE.TorusGeometry(r * 1.25, 0.01, 8, 16),
-      secondRingMat
-    );
-    ring2.rotation.x = Math.PI / 2;
-    ring2.position.y = 0.035;
-    c2.add(ring2);
-    c2.quaternion.copy(quatFromDir(inDir));
-    c2.position.copy(vSide.clone().multiplyScalar(spacing));
-    group.add(c2);
+      // Chrome/brass body protruding from the wall
+      const stub = new THREE.Mesh(
+        new THREE.CylinderGeometry(r * 0.95, r * 0.95, 0.1, 14),
+        accentMat || (isSchell ? mats.steel : mats.brass)
+      );
+      stub.position.y = 0.06;
+      inletG.add(stub);
 
-    // Shared fixture body centered between the twin EF/EC inlets
+      if (isSchell) {
+        // Classic chrome Schell angle stop valve (vanne d'arrêt Schell)
+        const knob = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.022, 0.022, 0.032, 12),
+          ringMat
+        );
+        knob.position.y = 0.115;
+        inletG.add(knob);
+
+        const outlet = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.016, 0.016, 0.055, 10),
+          mats.steel
+        );
+        outlet.rotation.x = Math.PI / 2;
+        outlet.position.set(0, 0.085, 0.038);
+        inletG.add(outlet);
+      } else {
+        addHexNut(inletG, r * 1.18, 0.038, 0.078, mats.brassDark);
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(r * 1.25, 0.01, 8, 16),
+          ringMat
+        );
+        ring.rotation.x = Math.PI / 2;
+        ring.position.y = 0.042;
+        inletG.add(ring);
+      }
+
+      inletG.quaternion.copy(quatFromDir(inDir));
+      if (offsetDist !== 0) {
+        inletG.position.copy(vSide.clone().multiplyScalar(offsetDist));
+      }
+      group.add(inletG);
+    };
+
+    addWallInlet(0, firstRingMat);
+    addWallInlet(spacing, secondRingMat);
+
+    // Shared fixture body centered between the coplanar EF/EC inlets
     const mid = vSide
       .clone()
       .multiplyScalar(spacing / 2)
@@ -934,13 +988,13 @@ export function buildPlacementMesh(
         group.add(riser);
       }
     } else {
-      // Lavabo / Évier white ceramic basin silhouette
+      // Lavabo / Évier white ceramic basin set slightly forward of the twin Schell valves
       const w = tt === 'evier' ? 0.36 : 0.26;
       const base = new THREE.Mesh(
         new THREE.BoxGeometry(w, 0.16, 0.22),
         accentMat || mats.ceramic
       );
-      base.position.copy(mid).add(dirToVec(inDir).multiplyScalar(0.08));
+      base.position.copy(mid).add(dirToVec(inDir).multiplyScalar(0.13));
       group.add(base);
 
       const spout = new THREE.Mesh(

@@ -33,15 +33,20 @@ import {
 } from '../types/builder3d';
 import { TubeFinish, WaterType } from '../types/plumbing';
 import {
+  angleFromDirKey,
   buildAutoRouteNodes,
   computeBuilderBom,
   computeBuilderLayout,
   createBlankNetwork,
   createStarterNetwork,
+  elbowOutVecFromAngle,
+  formatElbowAngleShort,
   getBreadcrumbPath,
   getDescendantIds,
   getRelativeDirOptions,
   loadBuilderNetwork,
+  nearestDirKey,
+  normalizeAngleDeg,
   oppositeDir,
   perpendicularDirs,
   resolveCollectorOutletDir,
@@ -85,6 +90,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const [tubeFinish, setTubeFinish] = useState<TubeFinish>('gaine');
   const [waterType, setWaterType] = useState<WaterType>('f');
   const [nextDir, setNextDir] = useState<DirKey>('+z');
+  const [elbowAngleDeg, setElbowAngleDeg] = useState<number>(0);
   const [reducedDia, setReducedDia] = useState<BuilderDiameter | ''>('');
   const [colWays, setColWays] = useState<number>(5);
   const [colOutletDir, setColOutletDir] = useState<DirKey>('+z');
@@ -530,17 +536,24 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         finish: tubeFinish,
       };
     } else if (addKind === 'coude') {
-      const relOpts = getRelativeDirOptions(activePort.dir);
-      const picked = relOpts.find((o) => o.key === nextDir) || relOpts[0];
+      const inVec = activePort.dirVec || {
+        x: activePort.dir === '+x' ? 1 : activePort.dir === '-x' ? -1 : 0,
+        y: activePort.dir === '+y' ? 1 : activePort.dir === '-y' ? -1 : 0,
+        z: activePort.dir === '+z' ? 1 : activePort.dir === '-z' ? -1 : 0,
+      };
+      const deg = normalizeAngleDeg(elbowAngleDeg);
+      const outVec = elbowOutVecFromAngle(inVec, deg);
+      const dirKey = nearestDirKey(outVec);
       node = {
         id,
         parentId: activePort.nodeId,
         parentPort: activePort.portIndex,
         kind: 'coude',
-        label: `Coude 90° ${picked.short}`,
+        label: `Coude 90° ${formatElbowAngleShort(deg, inVec)}`,
         water: waterType,
         diameter: tubeDia,
-        dir: picked.key,
+        dir: dirKey,
+        elbowAngleDeg: deg,
         ...(reducedDia && reducedDia !== tubeDia ? { reducedTo: reducedDia } : {}),
       };
     } else if (addKind === 'te') {
@@ -613,7 +626,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       // Automatically jump onto the mandatory hot-water outlet (Sortie EC)
       setActivePortKey(`${id}:0`);
       setWaterType('c');
-      setRouteNotice('Chauffe-eau ajouté — sortie EC (chaud) active pour continuer');
+      setRouteNotice('Chauffe-eau ajouté — sortie EC sous le ballon active');
     } else if (node.kind === 'raccord') {
       setActivePortKey(null);
       if (isDualWaterFixture(node.terminalType)) {
@@ -1018,29 +1031,62 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                 )}
                 {selectedNode.kind === 'coude' && (() => {
                   const selPl = layout.byId.get(selectedNode.id);
-                  const opts = selPl ? getRelativeDirOptions(selPl.inDir) : [];
+                  const inVec = selPl?.inVec || {
+                    x: selPl?.inDir === '+x' ? 1 : selPl?.inDir === '-x' ? -1 : 0,
+                    y: selPl?.inDir === '+y' ? 1 : selPl?.inDir === '-y' ? -1 : 0,
+                    z: selPl?.inDir === '+z' ? 1 : selPl?.inDir === '-z' ? -1 : 0,
+                  };
+                  const currentDeg =
+                    typeof selectedNode.elbowAngleDeg === 'number'
+                      ? normalizeAngleDeg(selectedNode.elbowAngleDeg)
+                      : angleFromDirKey(inVec, selPl?.outDir || selectedNode.dir);
+                  const applyAngle = (rawDeg: number) => {
+                    const deg = normalizeAngleDeg(rawDeg);
+                    const outVec = elbowOutVecFromAngle(inVec, deg);
+                    handleUpdateSelected({
+                      elbowAngleDeg: deg,
+                      dir: nearestDirKey(outVec),
+                      label: `Coude 90° ${formatElbowAngleShort(deg, inVec)}`,
+                    });
+                  };
                   return (
-                    <label className="inline-flex items-center gap-1 text-[11px] text-amber-900">
-                      Orientation
-                      <select
-                        value={selPl?.outDir || selectedNode.dir}
-                        onChange={(e) => {
-                          const key = e.target.value as DirKey;
-                          const picked = opts.find((o) => o.key === key);
-                          handleUpdateSelected({
-                            dir: key,
-                            label: `Coude 90° ${picked ? picked.short : DIR_SHORT[key]}`,
-                          });
-                        }}
-                        className="px-1.5 py-0.5 text-[11px] bg-white border border-amber-300 rounded"
-                      >
-                        {opts.map((o) => (
-                          <option key={o.key} value={o.key}>
-                            {o.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-amber-900">
+                      <span className="font-medium">Orientation :</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={355}
+                        step={5}
+                        value={currentDeg}
+                        onChange={(e) => applyAngle(Number(e.target.value))}
+                        className="w-24 sm:w-28 accent-amber-600 cursor-pointer"
+                        title="Rotation en degrés autour de l’axe du tuyau d’entrée"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        max={359}
+                        step={1}
+                        value={currentDeg}
+                        onChange={(e) => applyAngle(Number(e.target.value) || 0)}
+                        className="w-14 px-1.5 py-0.5 text-[11px] font-mono bg-white border border-amber-300 rounded text-right"
+                      />
+                      <span className="font-mono">°</span>
+                      {[0, 45, 90, 135, 180, 270].map((a) => (
+                        <button
+                          key={a}
+                          type="button"
+                          onClick={() => applyAngle(a)}
+                          className={`px-1.5 py-0.5 text-[10px] font-mono rounded border cursor-pointer ${
+                            currentDeg === a
+                              ? 'bg-amber-600 border-amber-700 text-white'
+                              : 'bg-white border-amber-300 text-amber-900 hover:bg-amber-100'
+                          }`}
+                        >
+                          {a}°
+                        </button>
+                      ))}
+                    </div>
                   );
                 })()}
                 {selectedNode.kind === 'te' && (() => {
@@ -1246,22 +1292,64 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
 
               {(addKind === 'coude' || addKind === 'te') && (
                 <>
-                  <select
-                    value={
-                      relativeDirOptions.some((o) => o.key === nextDir)
-                        ? nextDir
-                        : relativeDirOptions[0]?.key || '+y'
-                    }
-                    onChange={(e) => setNextDir(e.target.value as DirKey)}
-                    className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
-                    title="Orientation par rapport à l’axe du tuyau d’où l’on vient"
-                  >
-                    {relativeDirOptions.map((o) => (
-                      <option key={o.key} value={o.key}>
-                        {addKind === 'coude' ? `${o.label}` : `Piquage : ${o.label}`}
-                      </option>
-                    ))}
-                  </select>
+                  {addKind === 'coude' ? (
+                    <div className="inline-flex flex-wrap items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-md px-2 py-1">
+                      <span className="text-[11px] font-medium text-slate-600">
+                        {formatElbowAngleShort(elbowAngleDeg, activePort?.dirVec)}
+                      </span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={355}
+                        step={5}
+                        value={normalizeAngleDeg(elbowAngleDeg)}
+                        onChange={(e) => setElbowAngleDeg(Number(e.target.value))}
+                        className="w-20 sm:w-24 accent-[#174A86] cursor-pointer"
+                        title="Orientation en ° autour du tuyau d’entrée (0°=Haut, 90°=Droite, 180°=Bas, 270°=Gauche)"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        max={359}
+                        step={1}
+                        value={normalizeAngleDeg(elbowAngleDeg)}
+                        onChange={(e) => setElbowAngleDeg(normalizeAngleDeg(Number(e.target.value) || 0))}
+                        className="w-12 px-1 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-right"
+                      />
+                      <span className="text-[11px] text-slate-500">°</span>
+                      {[0, 45, 90, 180, 270].map((a) => (
+                        <button
+                          key={a}
+                          type="button"
+                          onClick={() => setElbowAngleDeg(a)}
+                          className={`px-1 py-0.5 text-[10px] font-mono rounded border cursor-pointer ${
+                            normalizeAngleDeg(elbowAngleDeg) === a
+                              ? 'bg-[#174A86] border-[#174A86] text-white'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          {a}°
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <select
+                      value={
+                        relativeDirOptions.some((o) => o.key === nextDir)
+                          ? nextDir
+                          : relativeDirOptions[0]?.key || '+y'
+                      }
+                      onChange={(e) => setNextDir(e.target.value as DirKey)}
+                      className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
+                      title="Orientation par rapport à l’axe du tuyau d’où l’on vient"
+                    >
+                      {relativeDirOptions.map((o) => (
+                        <option key={o.key} value={o.key}>
+                          Piquage : {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <select
                     value={tubeDia}
                     onChange={(e) => setTubeDia(e.target.value as BuilderDiameter)}
@@ -1381,12 +1469,14 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                   />
                   {termType === 'chauffe_eau' && (
                     <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 whitespace-nowrap">
-                      Entrée EF + Sortie EC
+                      EF + EC sous le ballon
                     </span>
                   )}
                   {isDualWaterFixture(termType) && (
                     <span className="text-[11px] font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded px-1.5 py-0.5 whitespace-nowrap">
-                      1 chaud + 1 froid
+                      {termType === 'lavabo' || termType === 'evier'
+                        ? '1C + 1F · Vannes Schell (même plan)'
+                        : '1C + 1F (même plan)'}
                     </span>
                   )}
                 </>
