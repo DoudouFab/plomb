@@ -937,6 +937,19 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => {
+              setShowMoreMenu(false);
+              setShowBlankModal(true);
+            }}
+            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md cursor-pointer whitespace-nowrap transition-colors"
+            title="Repartir de 0 (nouveau projet vierge)"
+            aria-label="Repartir de 0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Repartir de 0</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setShowMoreMenu((v) => !v)}
             className={`inline-flex items-center justify-center w-7 h-7 rounded-md cursor-pointer transition-colors ${
               showMoreMenu ? 'bg-slate-100 text-slate-900' : 'text-slate-600 hover:bg-slate-100'

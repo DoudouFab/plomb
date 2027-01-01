@@ -64,6 +64,7 @@ export default function App() {
   const [focusLineId, setFocusLineId] = useState<string | null>(null);
   const [showReference, setShowReference] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmBlank, setConfirmBlank] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
   const [showProjects, setShowProjects] = useState(false);
   const [user, setUser] = useState<User | null>(null);
@@ -475,6 +476,25 @@ export default function App() {
     setNotice({ text: 'Schéma d’origine restauré (Annuler possible).', tone: 'ok' });
   };
 
+  const handleStartBlankProject = () => {
+    setHistory((prev) => [...prev.slice(-79), state]);
+    setFuture([]);
+    setState({
+      D: [],
+      S: {
+        L: [],
+        C: [],
+        X: [],
+        O: [],
+        ok: {},
+        prefs: { ...DEFAULT_PREFS, projectName: 'Nouveau projet' },
+      },
+    });
+    setActiveProjectId(null);
+    setConfirmBlank(false);
+    setNotice({ text: 'Nouveau projet vierge créé (Annuler possible).', tone: 'ok' });
+  };
+
   const handleExportBuilderToProject = useCallback(
     (network: BuilderNetwork) => {
       const { nextState, addedLines, addedCollectors, addedOutlets } =
@@ -604,15 +624,44 @@ export default function App() {
             Ouvrir un .json
           </button>
           <span className="text-slate-300">|</span>
-          {!confirmReset ? (
-            <button
-              type="button"
-              onClick={() => setConfirmReset(true)}
-              className="inline-flex items-center gap-1.5 hover:text-slate-900 whitespace-nowrap cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Schéma d’origine
-            </button>
+          {!confirmReset && !confirmBlank ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setConfirmBlank(true)}
+                className="inline-flex items-center gap-1.5 text-slate-700 hover:text-[#174A86] font-medium whitespace-nowrap cursor-pointer"
+                title="Créer un projet totalement vierge"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Repartir de 0
+              </button>
+              <span className="text-slate-300">|</span>
+              <button
+                type="button"
+                onClick={() => setConfirmReset(true)}
+                className="inline-flex items-center gap-1.5 hover:text-slate-900 whitespace-nowrap cursor-pointer"
+              >
+                Schéma d’origine
+              </button>
+            </>
+          ) : confirmBlank ? (
+            <span className="inline-flex items-center gap-2">
+              <span className="text-amber-800 font-medium">Repartir de 0 ?</span>
+              <button
+                type="button"
+                onClick={handleStartBlankProject}
+                className="text-red-700 font-semibold hover:underline cursor-pointer"
+              >
+                Confirmer
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmBlank(false)}
+                className="text-slate-500 hover:text-slate-900 cursor-pointer"
+              >
+                Annuler
+              </button>
+            </span>
           ) : (
             <span className="inline-flex items-center gap-2">
               <span className="text-amber-800 font-medium">Réinitialiser le projet ?</span>
