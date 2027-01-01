@@ -126,6 +126,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const matsRef = useRef<PlumbingMaterialLib | null>(null);
   const requestRenderRef = useRef<(() => void) | null>(null);
   const setCamGoalRef = useRef<((pos: THREE.Vector3, target: THREE.Vector3) => void) | null>(null);
+  const focusSelectedRef = useRef<(() => void)>(() => {});
   const onPickRef = useRef<(nodeId: string | null, portKey: string | null, additive?: boolean) => void>(() => {});
   const networkRef = useRef(network);
   const layoutRef = useRef<ReturnType<typeof computeBuilderLayout> | null>(null);
@@ -262,7 +263,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     }
   };
 
-  // Keyboard shortcut H to toggle bottom dock, Escape to close menu/selection
+  // Keyboard shortcuts: H toggle dock, F focus selected piece, Escape clear menu/selection
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -273,8 +274,11 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       }
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-      if (e.key.toLowerCase() === 'h') {
+      const k = e.key.toLowerCase();
+      if (k === 'h') {
         setDockOpen((v) => !v);
+      } else if (k === 'f') {
+        focusSelectedRef.current();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -311,7 +315,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0xeef2f6);
-    scene.fog = new THREE.Fog(0xeef2f6, 18, 52);
+    scene.fog = new THREE.Fog(0xeef2f6, 36, 120);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
     const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
@@ -321,18 +325,25 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     const camera = new THREE.PerspectiveCamera(
       42,
       (mount.clientWidth || 800) / Math.max(1, mount.clientHeight || 520),
-      0.1,
-      120
+      0.08,
+      250
     );
     camera.position.set(5.5, 4.8, 7.6);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.08;
-    controls.minDistance = 1.0;
-    controls.maxDistance = 36;
-    controls.maxPolarAngle = Math.PI * 0.495;
-    controls.target.set(0.6, 1.8, 0.4);
+    controls.enableRotate = true;
+    controls.enableZoom = true;
+    controls.enablePan = true;
+    controls.screenSpacePanning = true;
+    controls.panSpeed = 1.15;
+    controls.minDistance = 0.25;
+    controls.maxDistance = 80;
+    // Allow orbiting freely above AND underneath pipes, water heaters & sinks
+    controls.maxPolarAngle = Math.PI * 0.98;
+    controls.minPolarAngle = 0.02;
+    controls.target.set(0.6, 1.4, 0.4);
     controls.update();
 
     // Warm/cool studio 3-point lighting rig
@@ -345,8 +356,8 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     key.shadow.mapSize.width = 2048;
     key.shadow.mapSize.height = 2048;
     key.shadow.camera.near = 1;
-    key.shadow.camera.far = 42;
-    const d = 12;
+    key.shadow.camera.far = 48;
+    const d = 16;
     key.shadow.camera.left = -d;
     key.shadow.camera.right = d;
     key.shadow.camera.top = d;
@@ -359,16 +370,23 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     rim.position.set(-10, 6, -9);
     scene.add(rim);
 
-    // Materials & drafting floor
+    // Materials & wide drafting floor (FrontSide so looking up from underneath stays unobstructed)
     const mats = createPlumbingMaterials(renderer.capabilities.getMaxAnisotropy());
     matsRef.current = mats;
 
-    const floorGeo = new THREE.PlaneGeometry(40, 40);
+    const floorGeo = new THREE.PlaneGeometry(100, 100);
     const floor = new THREE.Mesh(floorGeo, mats.floorMat);
     floor.rotation.x = -Math.PI / 2;
-    floor.position.y = 0;
+    floor.position.y = -0.005;
     floor.receiveShadow = true;
     scene.add(floor);
+
+    const gridHelper = new THREE.GridHelper(100, 100, 0x94a3b8, 0xd4dde8);
+    gridHelper.position.y = 0;
+    const gMat = gridHelper.material as THREE.Material;
+    gMat.transparent = true;
+    gMat.opacity = 0.55;
+    scene.add(gridHelper);
 
     const modelGroup = new THREE.Group();
     scene.add(modelGroup);
@@ -876,10 +894,105 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       }
     };
 
+    // Free-flight keyboard movement (ZQSD / WASD / Arrows + E/Space up, C down) moving camera & target together
+    const flyKeys = new Set<string>();
+    const flyForward = new THREE.Vector3();
+    const flyRight = new THREE.Vector3();
+    const flyDelta = new THREE.Vector3();
+    const worldUpVec = new THREE.Vector3(0, 1, 0);
+    let flyRaf = 0;
+
+    const runFlyStep = () => {
+      flyRaf = 0;
+      if (flyKeys.size === 0) return;
+      camAnimActive = false;
+
+      const distScale = Math.max(0.08, Math.min(0.45, camera.position.distanceTo(controls.target) * 0.035));
+      camera.getWorldDirection(flyForward);
+      flyForward.y = 0;
+      if (flyForward.lengthSq() < 1e-6) flyForward.set(0, 0, -1);
+      flyForward.normalize();
+      flyRight.crossVectors(flyForward, worldUpVec).normalize();
+
+      flyDelta.set(0, 0, 0);
+      if (flyKeys.has('arrowup') || flyKeys.has('z') || flyKeys.has('w')) flyDelta.add(flyForward);
+      if (flyKeys.has('arrowdown') || flyKeys.has('s')) flyDelta.sub(flyForward);
+      if (flyKeys.has('arrowright') || flyKeys.has('d')) flyDelta.add(flyRight);
+      if (flyKeys.has('arrowleft') || flyKeys.has('q') || flyKeys.has('a')) flyDelta.sub(flyRight);
+      if (flyKeys.has('e') || flyKeys.has(' ')) flyDelta.y += 1;
+      if (flyKeys.has('c')) flyDelta.y -= 1;
+
+      if (flyDelta.lengthSq() > 0) {
+        flyDelta.normalize().multiplyScalar(distScale);
+        camera.position.add(flyDelta);
+        controls.target.add(flyDelta);
+        requestRender();
+      }
+      if (!isSoftwareGl) {
+        flyRaf = requestAnimationFrame(runFlyStep);
+      } else {
+        flyRaf = window.setTimeout(runFlyStep, 80);
+      }
+    };
+
+    const onFlyKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      const k = e.key.toLowerCase();
+      if (
+        k === 'arrowup' ||
+        k === 'arrowdown' ||
+        k === 'arrowleft' ||
+        k === 'arrowright' ||
+        k === 'z' ||
+        k === 'q' ||
+        k === 's' ||
+        k === 'd' ||
+        k === 'w' ||
+        k === 'a' ||
+        k === 'e' ||
+        k === 'c' ||
+        k === ' '
+      ) {
+        if (k === ' ') e.preventDefault();
+        if (!flyKeys.has(k)) {
+          flyKeys.add(k);
+          if (!flyRaf) runFlyStep();
+        }
+      }
+    };
+    const onFlyKeyUp = (e: KeyboardEvent) => {
+      flyKeys.delete(e.key.toLowerCase());
+    };
+    const onWindowBlur = () => {
+      flyKeys.clear();
+    };
+
+    // Double-click any piece in 3D to re-center camera orbit right on that piece
+    const onDblClick = (e: MouseEvent) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(modelGroup.children, true);
+      const pieceHit = hits.find((h) => typeof h.object.userData?.nodeId === 'string');
+      if (pieceHit) {
+        const pt = pieceHit.point;
+        const offset = camera.position.clone().sub(controls.target);
+        const targetDist = Math.min(offset.length(), 3.2);
+        const newPos = pt.clone().add(offset.normalize().multiplyScalar(Math.max(1.0, targetDist)));
+        setCamGoalRef.current?.(newPos, pt.clone());
+      }
+    };
+
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
     renderer.domElement.addEventListener('pointercancel', endGizmoDrag);
+    renderer.domElement.addEventListener('dblclick', onDblClick);
+    window.addEventListener('keydown', onFlyKeyDown);
+    window.addEventListener('keyup', onFlyKeyUp);
+    window.addEventListener('blur', onWindowBlur);
 
     const resizeObserver = new ResizeObserver(() => {
       const w = mount.clientWidth || 800;
@@ -899,15 +1012,23 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     return () => {
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
+      cancelAnimationFrame(flyRaf);
+      clearTimeout(flyRaf);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       renderer.domElement.removeEventListener('pointercancel', endGizmoDrag);
+      renderer.domElement.removeEventListener('dblclick', onDblClick);
+      window.removeEventListener('keydown', onFlyKeyDown);
+      window.removeEventListener('keyup', onFlyKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
       controls.dispose();
       disposeObjectTree(modelGroup);
       disposeObjectTree(gizmoGroup);
       floorGeo.dispose();
+      gridHelper.geometry.dispose();
+      gMat.dispose();
       mats.dispose();
       envRT.dispose();
       renderer.dispose();
@@ -961,11 +1082,11 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     requestRenderRef.current?.();
   }, [layout, selectedNodeIdSet, selectedNodeIds, activePort]);
 
-  // Smooth camera preset framing
+  // Smooth camera preset framing + focus on any selected piece or active port
   const frameCamera = useCallback(
     (preset: CamPreset) => {
       const { center, span } = layout.bounds;
-      _targetVec.set(center.x, Math.max(0.8, center.y), center.z);
+      _targetVec.set(center.x, Math.max(0.45, center.y), center.z);
       const dist = Math.max(4.8, span * 1.45);
       if (preset === 'iso') {
         _camGoal.set(
@@ -982,6 +1103,25 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     },
     [layout.bounds]
   );
+
+  const focusSelected = useCallback(() => {
+    const focusNodeId = selectedNodeIds[0] || activePort?.nodeId;
+    const pl = focusNodeId ? layout.byId.get(focusNodeId) : null;
+    if (!pl) {
+      frameCamera('iso');
+      return;
+    }
+    const cx = (pl.start.x + pl.end.x) / 2;
+    const cy = (pl.start.y + pl.end.y) / 2;
+    const cz = (pl.start.z + pl.end.z) / 2;
+    const span = Math.max(0.8, Math.hypot(pl.end.x - pl.start.x, pl.end.y - pl.start.y, pl.end.z - pl.start.z));
+    const dist = Math.max(1.6, span * 1.9);
+    _targetVec.set(cx, cy, cz);
+    _camGoal.set(cx + dist * 0.62, cy + dist * 0.45, cz + dist * 0.72);
+    setCamGoalRef.current?.(_camGoal.clone(), _targetVec.clone());
+  }, [selectedNodeIds, activePort, layout.byId, frameCamera]);
+
+  focusSelectedRef.current = focusSelected;
 
   // Frame initial view once on mount
   const framedOnceRef = useRef(false);
@@ -1487,6 +1627,15 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
             {label}
           </button>
         ))}
+        <div className="my-0.5 border-t border-slate-100" />
+        <button
+          type="button"
+          onClick={focusSelected}
+          className="px-2 py-1 text-[11px] font-medium text-[#174A86] hover:bg-sky-50 rounded-md cursor-pointer transition-colors"
+          title="Centrer la caméra sur la pièce sélectionnée (F) · Clic droit : déplacer · Double-clic : viser · Flèches/ZQSD : voler librement (E/C hauteur)"
+        >
+          Viser
+        </button>
       </div>
 
       {/* Empty state overlay when the 3D network has been reset to 0 pieces */}
