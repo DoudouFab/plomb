@@ -2274,10 +2274,210 @@ export function mergeBuilderIntoProjectState(
   };
 }
 
+interface SimplifiedRun {
+  /** Primary (first) tube node ID in the collapsed chain, used for stable b3d-l-* IDs */
+  primaryTubeId: string | null;
+  tubeIds: string[];
+  elbowIds: string[];
+  valveIds: string[];
+  water: 'f' | 'c';
+  diameter: Diameter;
+  finish: TubeFinish;
+  totalMeters: number;
+  elbowCount: number;
+  reducedElbowCount: number;
+  crd: string;
+  label: string;
+  fromNodeId: string;
+  fromPortIndex: number;
+  toNodeId: string | null;
+  /** True if the run's last node is a tube whose `connectsToFixture` links to a dual-water inlet */
+  connectsToFixture?: { nodeId: string; portIndex: number };
+}
+
+interface SimplifiedGraph {
+  nodeById: Map<string, BuilderNode>;
+  roots: BuilderNode[];
+  runsByFromPort: Map<string, SimplifiedRun>;
+  runsByPrimaryTubeId: Map<string, SimplifiedRun>;
+  runs: SimplifiedRun[];
+}
+
+function isKeySchematicNode(n: BuilderNode): boolean {
+  return (
+    n.kind === 'compteur' ||
+    n.kind === 'collecteur' ||
+    n.kind === 'te' ||
+    n.kind === 'raccord'
+  );
+}
+
 /**
- * Projects the 3D water path network onto PlombPlan's 2D 1400x980 SVG schematic canvas.
- * Generates native PipeEl, ValveEl (grouped on collectors), TextEl labels, WaterLine entries,
- * Collector entries, and clickable OutletPoint markers at their exact projected coordinates.
+ * Collapses arbitrary 3D chains of tubes, elbows, and inline valves between key schematic nodes
+ * (sources, collectors, tees, water heaters, terminal fixtures) into single logical principle runs.
+ * This ensures the 2D schema stays a clean simplified "schéma de principe" regardless of 3D routing.
+ */
+function buildSimplifiedGraph(network: BuilderNetwork): SimplifiedGraph {
+  const nodeById = new Map<string, BuilderNode>();
+  const childrenByParentPort = new Map<string, BuilderNode>();
+
+  for (const n of network.nodes) {
+    nodeById.set(n.id, n);
+    if (n.parentId) {
+      childrenByParentPort.set(`${n.parentId}:${n.parentPort}`, n);
+    }
+  }
+
+  const roots = network.nodes.filter((n) => !n.parentId || !nodeById.has(n.parentId));
+  const runsByFromPort = new Map<string, SimplifiedRun>();
+  const runsByPrimaryTubeId = new Map<string, SimplifiedRun>();
+  const runs: SimplifiedRun[] = [];
+  const visitedKeyIds = new Set<string>();
+
+  const getPortIndices = (n: BuilderNode): number[] => {
+    if (n.kind === 'collecteur') {
+      const ways = Math.max(2, Math.min(8, Math.round(n.ways || 4)));
+      // Ways 0..ways-1 plus optional far continuation port = ways
+      const arr: number[] = [];
+      for (let i = 0; i <= ways; i++) arr.push(i);
+      return arr;
+    }
+    if (n.kind === 'te') return [0, 1];
+    if (n.kind === 'compteur') return [0];
+    if (n.kind === 'raccord' && n.terminalType === 'chauffe_eau') return [0];
+    return [];
+  };
+
+  const walkRun = (fromNode: BuilderNode, fromPortIndex: number, firstChild: BuilderNode) => {
+    const tubeIds: string[] = [];
+    const elbowIds: string[] = [];
+    const valveIds: string[] = [];
+    let totalMeters = 0;
+    let elbowCount = 0;
+    let reducedElbowCount = 0;
+    let crd = '';
+    let firstTube: BuilderNode | null = null;
+    let lastConnectsToFixture: { nodeId: string; portIndex: number } | undefined;
+    let cur: BuilderNode | undefined = firstChild;
+    let toNode: BuilderNode | null = null;
+    let guard = 0;
+
+    while (cur && guard < 200) {
+      guard++;
+      if (isKeySchematicNode(cur)) {
+        toNode = cur;
+        break;
+      }
+      if (cur.kind === 'tube') {
+        if (!firstTube) firstTube = cur;
+        tubeIds.push(cur.id);
+        totalMeters += Math.max(0, Number(cur.lengthM) || 0);
+        if (cur.connectsToFixture) {
+          lastConnectsToFixture = cur.connectsToFixture;
+        }
+      } else if (cur.kind === 'coude') {
+        elbowIds.push(cur.id);
+        if (cur.reducedTo && cur.reducedTo !== cur.diameter) {
+          reducedElbowCount += 1;
+          crd = `${normalizeCatalogDiameter(cur.diameter)}×${normalizeCatalogDiameter(cur.reducedTo)}`;
+        } else {
+          elbowCount += 1;
+        }
+      } else if (cur.kind === 'vanne') {
+        valveIds.push(cur.id);
+      }
+      cur = childrenByParentPort.get(`${cur.id}:0`);
+    }
+
+    const diameter: Diameter = firstTube
+      ? normalizeCatalogDiameter(firstTube.diameter)
+      : normalizeCatalogDiameter(toNode?.diameter || fromNode.diameter);
+    const water: 'f' | 'c' =
+      firstTube?.water || (fromNode.kind === 'raccord' && fromNode.terminalType === 'chauffe_eau' ? 'c' : firstChild.water);
+    const finish: TubeFinish = firstTube?.finish || 'gaine';
+
+    let label = '';
+    if (toNode) {
+      if (toNode.kind === 'raccord') {
+        label = toNode.label || 'Appareil';
+      } else if (toNode.kind === 'collecteur') {
+        label = firstTube?.label || toNode.label || 'Collecteur';
+      } else {
+        label = firstTube?.label || toNode.label || `Ø${diameter}`;
+      }
+    } else if (lastConnectsToFixture) {
+      const fx = nodeById.get(lastConnectsToFixture.nodeId);
+      label = fx ? `${fx.label} (${water === 'c' ? 'EC' : 'EF'})` : firstTube?.label || `Ø${diameter}`;
+    } else {
+      label = firstTube?.label || `Branche Ø${diameter}`;
+    }
+
+    const run: SimplifiedRun = {
+      primaryTubeId: firstTube ? firstTube.id : null,
+      tubeIds,
+      elbowIds,
+      valveIds,
+      water,
+      diameter,
+      finish,
+      totalMeters: Math.round(totalMeters * 100) / 100,
+      elbowCount,
+      reducedElbowCount,
+      crd,
+      label,
+      fromNodeId: fromNode.id,
+      fromPortIndex,
+      toNodeId: toNode ? toNode.id : null,
+      ...(lastConnectsToFixture ? { connectsToFixture: lastConnectsToFixture } : {}),
+    };
+
+    runsByFromPort.set(`${fromNode.id}:${fromPortIndex}`, run);
+    if (run.primaryTubeId) {
+      runsByPrimaryTubeId.set(run.primaryTubeId, run);
+    }
+    runs.push(run);
+
+    if (toNode && !visitedKeyIds.has(toNode.id)) {
+      visitKey(toNode);
+    }
+  };
+
+  const visitKey = (node: BuilderNode) => {
+    if (visitedKeyIds.has(node.id)) return;
+    visitedKeyIds.add(node.id);
+    for (const pIdx of getPortIndices(node)) {
+      const child = childrenByParentPort.get(`${node.id}:${pIdx}`);
+      if (child) {
+        walkRun(node, pIdx, child);
+      }
+    }
+  };
+
+  for (const r of roots) {
+    if (isKeySchematicNode(r)) {
+      visitKey(r);
+    } else {
+      // Non-key root fallback: create a synthetic run starting at this root
+      const fakeId = r.id;
+      walkRun({ ...r, id: fakeId }, 0, r);
+    }
+  }
+
+  return { nodeById, roots, runsByFromPort, runsByPrimaryTubeId, runs };
+}
+
+function snap5(n: number): number {
+  return Math.round(n / 5) * 5;
+}
+
+/**
+ * Generates a simplified orthogonal "schéma de principe" matching the user's hand-drawn sketch style:
+ * - Strictly horizontal & vertical straight lines (zero 3D foreshortening, zero winding paths)
+ * - Collapsed tube/elbow chains into clean single logical lines with summed meters & fittings
+ * - Main distribution collector as a horizontal bus bar with integrated valves (×)
+ * - Paired water heater + hot collector drawn cleanly parallel in red above/beside the cold main
+ * - Sub-collectors rendered as clean vertical comb bars ("Coll. N voies") with evenly spaced stubs
+ * - Preserves live bidirectional b3d-l-*, b3d-c-*, b3d-o-* linkage and custom outlet choices
  */
 export function projectBuilderToSchema(
   state: ProjectState,
@@ -2297,7 +2497,6 @@ export function projectBuilderToSchema(
     if (o.id.startsWith('b3d-o-')) prevOutletById.set(o.id, o);
   });
 
-  // If the 3D network was reset to empty, cleanly clear generated 3D items while preserving manual entries
   if (network.nodes.length === 0) {
     const had3dHeader = state.D.some(
       (el) => el.t === 't' && el.s.startsWith('Schéma issu de Création 3D')
@@ -2324,317 +2523,929 @@ export function projectBuilderToSchema(
     };
   }
 
-  const layout = computeBuilderLayout(network);
-  const bom = computeBuilderBom(network);
+  const graph = buildSimplifiedGraph(network);
+  const { nodeById, roots, runsByFromPort, runs } = graph;
 
-  // Isometric-elevation projection so X=horizontal, Y=vertical up, Z=depth offset diagonally
-  const rawProject = (v: Vec3Tuple) => ({
-    u: v.x + 0.48 * v.z,
-    v: -v.y + 0.36 * v.z,
+  // Build WaterLines (1 per collapsed logical run with at least 1 tube)
+  const lines: WaterLine[] = [];
+  const lineIdByRun = new Map<SimplifiedRun, string>();
+  for (const run of runs) {
+    if (!run.primaryTubeId) continue;
+    const lid = `b3d-l-${run.primaryTubeId}`;
+    lineIdByRun.set(run, lid);
+    lines.push({
+      id: lid,
+      n: run.label,
+      d: run.diameter,
+      m: run.totalMeters,
+      ce: run.elbowCount,
+      cr: run.reducedElbowCount,
+      te: 0,
+      tr: 0,
+      crd: run.crd,
+      trd: '',
+      finish: run.finish,
+    });
+  }
+
+  // Count tees attached to each upstream run
+  for (const n of network.nodes) {
+    if (n.kind !== 'te') continue;
+    const ownerRun = runs.find((r) => r.toNodeId === n.id && r.primaryTubeId);
+    const lid = ownerRun ? lineIdByRun.get(ownerRun) : undefined;
+    const wl = lid ? lines.find((l) => l.id === lid) : undefined;
+    if (!wl) continue;
+    if (n.reducedTo && n.reducedTo !== n.diameter) {
+      wl.tr += 1;
+      wl.trd = `${normalizeCatalogDiameter(n.diameter)}×${normalizeCatalogDiameter(n.reducedTo)}×${normalizeCatalogDiameter(n.diameter)}`;
+    } else {
+      wl.te += 1;
+    }
+  }
+
+  // Build Collector entries (1-to-1 with 3D collecteur nodes)
+  const collectors: Collector[] = [];
+  for (const n of network.nodes) {
+    if (n.kind !== 'collecteur') continue;
+    const ways = Math.max(2, Math.min(8, Math.round(n.ways || 4)));
+    collectors.push({
+      id: `b3d-c-${n.id}`,
+      n: n.label || `Collecteur ${ways} voies`,
+      v: ways,
+      d: normalizeCatalogDiameter(n.diameter),
+      f: n.water === 'c' ? 'chaud' : 'froid',
+      q: 1,
+    });
+  }
+
+  const outlets: OutletPoint[] = [];
+  const rawEls: SchemaElement[] = [];
+  let pipeCount = 0;
+
+  const pushPipe = (c: 'f' | 'c', pts: [number, number][], l?: string) => {
+    // Deduplicate consecutive identical points
+    const clean: [number, number][] = [];
+    for (const pt of pts) {
+      const sx = snap5(pt[0]);
+      const sy = snap5(pt[1]);
+      const prev = clean[clean.length - 1];
+      if (!prev || prev[0] !== sx || prev[1] !== sy) {
+        clean.push([sx, sy]);
+      }
+    }
+    if (clean.length < 2) return;
+    rawEls.push(l ? { t: 'p', c, p: clean, l } : { t: 'p', c, p: clean });
+    pipeCount++;
+  };
+
+  const pushValve = (x: number, y: number, c?: string) => {
+    rawEls.push(c ? { t: 'v', x: snap5(x), y: snap5(y), c } : { t: 'v', x: snap5(x), y: snap5(y) });
+  };
+
+  const pushText = (x: number, y: number, s: string, r = 0) => {
+    rawEls.push({ t: 't', x: snap5(x), y: snap5(y), s, r });
+  };
+
+  const registerCompteurOutlet = (node: BuilderNode, x: number, y: number) => {
+    const normD = normalizeCatalogDiameter(node.diameter);
+    const st = node.startType || 'compteur_m_20_27';
+    const isMale34 = st === 'compteur_m_20_27';
+    const isFem34 = st === 'compteur_f_20_27';
+    const presentType = isMale34 ? 'm_20_27' : isFem34 ? 'f_20_27' : 'f_26_34';
+    const adapterLabel = isMale34
+      ? `Raccord multicouche à sertir écrou tournant F Ø${normD} — 3/4" (20×27)`
+      : isFem34
+      ? `Raccord multicouche à sertir mâle Ø${normD} — 3/4" (20×27)`
+      : `Raccord multicouche à sertir mâle Ø${normD} — 1" (26×34)`;
+    const adapterCatalogId = isMale34
+      ? normD === '16'
+        ? 'rac-ecrou-16-2027'
+        : normD === '20'
+        ? 'rac-ecrou-20-2027'
+        : 'rac-ecrou-26-2027'
+      : isFem34
+      ? 'rac-male-26-2027'
+      : 'rac-male-26-2634';
+    const oid = `b3d-o-${node.id}`;
+    const prevO = prevOutletById.get(oid);
+    const keepCustom = prevO && prevO.diameter === normD && prevO.presentType === presentType;
+    outlets.push({
+      id: oid,
+      name: node.label,
+      kind: 'alimentation',
+      water: node.water,
+      x: snap5(x),
+      y: snap5(y),
+      diameter: normD,
+      mounting: keepCustom ? prevO.mounting : 'apparent',
+      presentType,
+      presentStatus: keepCustom ? prevO.presentStatus : 'existant',
+      presentQty: keepCustom ? prevO.presentQty : 1,
+      ...(keepCustom && prevO.presentLabel ? { presentLabel: prevO.presentLabel } : {}),
+      ...(keepCustom && prevO.presentCatalogId ? { presentCatalogId: prevO.presentCatalogId } : {}),
+      adapterStatus: keepCustom ? prevO.adapterStatus : 'a_acheter',
+      adapterLabel: keepCustom ? prevO.adapterLabel : adapterLabel,
+      adapterQty: keepCustom ? prevO.adapterQty : 1,
+      adapterCatalogId: keepCustom ? prevO.adapterCatalogId : adapterCatalogId,
+      ...(keepCustom && prevO.notes ? { notes: prevO.notes } : {}),
+      configured: true,
+    });
+  };
+
+  const registerRaccordOutlet = (node: BuilderNode, x: number, y: number) => {
+    const normD = normalizeCatalogDiameter(node.diameter);
+    const isCE = node.terminalType === 'chauffe_eau';
+    const isDual = isDualWaterFixture(node.terminalType);
+    const is34 = isCE || node.terminalType === 'raccord_f_20_27';
+    const defaultPresentType = is34 ? 'm_20_27' : 'm_15_21';
+    const defaultMounting = node.terminalType === 'applique_cloison' ? 'cloison_creuse' : 'apparent';
+    const adapterCatalogId = isCE
+      ? normD === '16'
+        ? 'rac-ecrou-16-2027'
+        : normD === '26'
+        ? 'rac-ecrou-26-2027'
+        : 'rac-ecrou-20-2027'
+      : node.terminalType === 'applique_cloison'
+      ? 'rac-cloison-16-1521'
+      : normD === '20'
+      ? 'rac-ecrou-20-1521'
+      : 'rac-ecrou-16-1521';
+    const oid = `b3d-o-${node.id}`;
+    const prevO = prevOutletById.get(oid);
+    const keepCustom = prevO && prevO.diameter === normD && prevO.mounting === defaultMounting;
+    outlets.push({
+      id: oid,
+      name: isCE ? `${node.label} (EF → EC)` : node.label,
+      kind: 'appareil',
+      water: isCE || isDual ? 'fc' : node.water,
+      x: snap5(x),
+      y: snap5(y),
+      diameter: normD,
+      mounting: keepCustom ? prevO.mounting : defaultMounting,
+      presentType: keepCustom ? prevO.presentType : defaultPresentType,
+      presentStatus: keepCustom ? prevO.presentStatus : 'fourni',
+      presentQty: keepCustom ? prevO.presentQty : isDual || isCE ? 2 : 1,
+      ...(keepCustom && prevO.presentLabel ? { presentLabel: prevO.presentLabel } : {}),
+      ...(keepCustom && prevO.presentCatalogId ? { presentCatalogId: prevO.presentCatalogId } : {}),
+      adapterStatus: keepCustom ? prevO.adapterStatus : 'a_acheter',
+      adapterLabel: keepCustom
+        ? prevO.adapterLabel
+        : isCE
+        ? `Raccord multicouche à sertir écrou tournant F Ø${normD} — 3/4" (20×27)`
+        : node.terminalType === 'applique_cloison'
+        ? `Kit applique cloison creuse multicouche Ø${normD} — 1/2" (15×21)`
+        : `Raccord multicouche à sertir écrou tournant F Ø${normD} — 1/2" (15×21)`,
+      adapterQty: keepCustom ? prevO.adapterQty : isDual || isCE ? 2 : 1,
+      adapterCatalogId: keepCustom ? prevO.adapterCatalogId : adapterCatalogId,
+      ...(keepCustom && prevO.notes ? { notes: prevO.notes } : {}),
+      configured: true,
+    });
+  };
+
+  // Helper: classify whether a collector should be drawn as a compact vertical comb bar
+  // (all connected children are simple terminal fixtures / dead-ends, like WC/LM or SDB manifolds in the sketch)
+  const isTerminalCombCollector = (colNode: BuilderNode): boolean => {
+    const ways = Math.max(2, Math.min(8, Math.round(colNode.ways || 4)));
+    let occupied = 0;
+    for (let w = 0; w <= ways; w++) {
+      const r = runsByFromPort.get(`${colNode.id}:${w}`);
+      if (!r) continue;
+      occupied++;
+      if (!r.toNodeId) continue;
+      const target = nodeById.get(r.toNodeId);
+      if (
+        target &&
+        (target.kind === 'collecteur' ||
+          target.kind === 'te' ||
+          (target.kind === 'raccord' && target.terminalType === 'chauffe_eau'))
+      ) {
+        return false;
+      }
+    }
+    return occupied >= 0;
+  };
+
+  const getChildRuns = (node: BuilderNode): { portIndex: number; run: SimplifiedRun }[] => {
+    const res: { portIndex: number; run: SimplifiedRun }[] = [];
+    const maxP =
+      node.kind === 'collecteur'
+        ? Math.max(2, Math.min(8, Math.round(node.ways || 4)))
+        : node.kind === 'te'
+        ? 1
+        : 0;
+    for (let i = 0; i <= maxP; i++) {
+      const r = runsByFromPort.get(`${node.id}:${i}`);
+      if (r) res.push({ portIndex: i, run: r });
+    }
+    return res;
+  };
+
+  const shortFixtureLabel = (node: BuilderNode): string => {
+    const cleaned = (node.label || 'Appareil')
+      .replace(/^Voie \d+\s*[—-]\s*/i, '')
+      .replace(/^Sortie\s*:\s*/i, '')
+      .trim();
+    return cleaned.length > 22 ? `${cleaned.slice(0, 20)}…` : cleaned;
+  };
+
+  const shortLineToken = (run: SimplifiedRun): string => {
+    const lid = lineIdByRun.get(run);
+    return lid ? `{${lid}}` : `Ø${run.diameter}`;
+  };
+
+  // Detect chauffe-eau feeding a hot collector directly on a branch of a main cold collector
+  // so we can render the hot collector as a parallel red horizontal bus bar just above the cold bar (matching the croquis!)
+  interface PairedHotBus {
+    ceNode: BuilderNode;
+    ceInRun: SimplifiedRun;
+    hotRun: SimplifiedRun;
+    hotColNode: BuilderNode;
+  }
+  const pairedHotByColdColId = new Map<string, PairedHotBus>();
+  const skipRunKeys = new Set<string>();
+
+  for (const n of network.nodes) {
+    if (n.kind !== 'collecteur' || n.water === 'c') continue;
+    const ways = Math.max(2, Math.min(8, Math.round(n.ways || 4)));
+    for (let w = 0; w <= ways; w++) {
+      const r = runsByFromPort.get(`${n.id}:${w}`);
+      if (!r || !r.toNodeId) continue;
+      const target = nodeById.get(r.toNodeId);
+      if (target && target.kind === 'raccord' && target.terminalType === 'chauffe_eau') {
+        const hotRun = runsByFromPort.get(`${target.id}:0`);
+        const hotTarget = hotRun?.toNodeId ? nodeById.get(hotRun.toNodeId) : undefined;
+        if (hotRun && hotTarget && hotTarget.kind === 'collecteur' && hotTarget.water === 'c') {
+          pairedHotByColdColId.set(n.id, {
+            ceNode: target,
+            ceInRun: r,
+            hotRun,
+            hotColNode: hotTarget,
+          });
+          skipRunKeys.add(`${n.id}:${w}`);
+          break;
+        }
+      }
+    }
+  }
+
+  // Recursive horizontal span estimation for clean non-overlapping bottom-up orthogonal trees
+  const LEAF_W = 165;
+  const COMB_W = 240;
+  const WAY_PITCH_X = 95;
+  const COMB_PITCH_Y = 50;
+  const LEVEL_RISE_Y = 175;
+  const HOT_BUS_GAP_Y = 55;
+
+  const estimateSubtreeWidth = (nodeId: string, seen = new Set<string>()): number => {
+    if (seen.has(nodeId)) return LEAF_W;
+    seen.add(nodeId);
+    const node = nodeById.get(nodeId);
+    if (!node) return LEAF_W;
+
+    if (node.kind === 'raccord') {
+      if (node.terminalType === 'chauffe_eau') {
+        const hr = runsByFromPort.get(`${node.id}:0`);
+        return hr?.toNodeId ? Math.max(LEAF_W + 40, estimateSubtreeWidth(hr.toNodeId, seen)) : LEAF_W;
+      }
+      return LEAF_W;
+    }
+
+    if (node.kind === 'collecteur') {
+      if (isTerminalCombCollector(node)) return COMB_W;
+      const ways = Math.max(2, Math.min(8, Math.round(node.ways || 4)));
+      const childRuns = getChildRuns(node).filter(
+        (cr) => !skipRunKeys.has(`${node.id}:${cr.portIndex}`)
+      );
+      if (childRuns.length === 0) return Math.max(COMB_W, (ways + 1) * WAY_PITCH_X);
+      const sumW = childRuns.reduce((acc, cr) => {
+        if (!cr.run.toNodeId) return acc + 70;
+        return acc + estimateSubtreeWidth(cr.run.toNodeId, seen) + 30;
+      }, 0);
+      return Math.max((ways + 1) * WAY_PITCH_X, sumW);
+    }
+
+    if (node.kind === 'te') {
+      const cr = getChildRuns(node);
+      if (cr.length === 0) return LEAF_W;
+      const sumW = cr.reduce(
+        (acc, c) => acc + (c.run.toNodeId ? estimateSubtreeWidth(c.run.toNodeId, seen) : LEAF_W) + 25,
+        0
+      );
+      return Math.max(LEAF_W, sumW);
+    }
+
+    const r0 = runsByFromPort.get(`${node.id}:0`);
+    return r0?.toNodeId ? estimateSubtreeWidth(r0.toNodeId, seen) : LEAF_W;
+  };
+
+  // Draw a terminal fixture stub + optional parallel indicator for dual-water fixtures
+  const drawFixtureLeaf = (
+    node: BuilderNode,
+    run: SimplifiedRun,
+    fromX: number,
+    fromY: number,
+    endX: number,
+    endY: number,
+    side: 'right' | 'left' | 'up',
+    isDualCompanion = false
+  ) => {
+    const lid = lineIdByRun.get(run);
+    const midY = side === 'up' ? endY + 25 : endY;
+    const pts: [number, number][] =
+      side === 'up'
+        ? [
+            [fromX, fromY],
+            [endX, fromY],
+            [endX, endY],
+          ]
+        : [
+            [fromX, fromY],
+            [fromX, midY],
+            [endX, midY],
+          ];
+    pushPipe(run.water, pts, lid);
+
+    // Inline valves on the collapsed run
+    if (run.valveIds.length > 0) {
+      pushValve((fromX + endX) / 2, side === 'up' ? fromY : midY);
+    }
+
+    if (isDualCompanion) {
+      return;
+    }
+
+    const isDual = isDualWaterFixture(node.terminalType);
+    if (isDual) {
+      const otherColor: 'f' | 'c' = node.water === 'f' ? 'c' : 'f';
+      const stubOff = side === 'up' ? 14 : -12;
+      if (side === 'up') {
+        pushPipe(otherColor, [
+          [endX + stubOff, endY + 42],
+          [endX + stubOff, endY],
+        ]);
+      } else {
+        const startStubX = side === 'right' ? endX - 42 : endX + 42;
+        pushPipe(otherColor, [
+          [startStubX, endY + stubOff],
+          [endX, endY + stubOff],
+        ]);
+      }
+    }
+
+    registerRaccordOutlet(node, endX, endY);
+    const lbl = `${shortFixtureLabel(node)} ${shortLineToken(run)}`;
+    if (side === 'left') {
+      const approxW = Math.min(200, Math.max(75, lbl.length * 7.2));
+      pushText(endX - approxW - 8, endY + 5, lbl, 0);
+    } else if (side === 'up') {
+      pushText(endX - 40, endY - 12, lbl, 0);
+    } else {
+      pushText(endX + 14, endY + 5, lbl, 0);
+    }
+  };
+
+  // Draw a compact vertical comb collector (like WC/LM, Éviers/L-V, SDB Bain, SDB Douche in the croquis)
+  const drawVerticalCombCollector = (
+    colNode: BuilderNode,
+    anchorX: number,
+    bottomY: number,
+    incomingRun: SimplifiedRun | null,
+    side: 'right' | 'left' = 'right'
+  ): { topY: number; barX: number } => {
+    const colId = `b3d-c-${colNode.id}`;
+    const ways = Math.max(2, Math.min(8, Math.round(colNode.ways || 4)));
+    const barHeight = Math.max(1, ways - 1) * COMB_PITCH_Y;
+    const topY = bottomY - barHeight;
+    const barX = anchorX;
+    const stubDir = side === 'right' ? 1 : -1;
+    const stubLen = 62;
+
+    // Vertical manifold spine
+    pushPipe(colNode.water, [
+      [barX, bottomY + 12],
+      [barX, topY - 10],
+    ]);
+
+    // Ways 0..ways-1 evenly spaced from top to bottom
+    for (let w = 0; w < ways; w++) {
+      const wy = topY + w * COMB_PITCH_Y;
+      if (colNode.integratedValves !== false) {
+        pushValve(barX, wy, colId);
+      }
+      const run = runsByFromPort.get(`${colNode.id}:${w}`);
+      if (!run) continue;
+
+      const endX = barX + stubDir * stubLen;
+      const lid = lineIdByRun.get(run);
+      if (run.toNodeId) {
+        const target = nodeById.get(run.toNodeId);
+        if (target && target.kind === 'raccord') {
+          drawFixtureLeaf(target, run, barX, wy, endX, wy, side);
+          continue;
+        }
+      }
+      // Open stub / auto-routed dual-water tube
+      pushPipe(run.water, [
+        [barX, wy],
+        [endX, wy],
+      ], lid);
+      if (run.connectsToFixture) {
+        const fx = nodeById.get(run.connectsToFixture.nodeId);
+        pushText(
+          side === 'right' ? endX + 12 : endX - 110,
+          wy + 5,
+          `${fx ? shortFixtureLabel(fx) : 'Racc.'} ${shortLineToken(run)}`,
+          0
+        );
+      } else {
+        pushText(
+          side === 'right' ? endX + 12 : endX - 100,
+          wy + 5,
+          shortLineToken(run),
+          0
+        );
+      }
+    }
+
+    // Optional far-end axial continuation (port === ways)
+    const farRun = runsByFromPort.get(`${colNode.id}:${ways}`);
+    if (farRun) {
+      const lid = lineIdByRun.get(farRun);
+      const endY = topY - 50;
+      pushPipe(farRun.water, [
+        [barX, topY - 10],
+        [barX, endY],
+      ], lid);
+      if (farRun.toNodeId) {
+        const farTarget = nodeById.get(farRun.toNodeId);
+        if (farTarget && farTarget.kind === 'raccord') {
+          registerRaccordOutlet(farTarget, barX, endY);
+          pushText(barX + 12, endY + 4, `${shortFixtureLabel(farTarget)} ${shortLineToken(farRun)}`, 0);
+        }
+      } else {
+        pushText(barX + 12, endY + 4, shortLineToken(farRun), 0);
+      }
+    }
+
+    // Vertical manifold label beside bar (just like "Coll. 3 voies" in the croquis)
+    const lblX = side === 'right' ? barX - 20 : barX + 26;
+    pushText(lblX, bottomY - 4, `Coll. {#${colId}} voies`, -90);
+
+    // Label incoming line if any
+    if (incomingRun) {
+      const inMid = incomingRun.label.length > 0 ? shortLineToken(incomingRun) : '';
+      if (inMid && incomingRun.totalMeters > 0) {
+        pushText(barX + (side === 'right' ? 10 : -16), bottomY + 60, inMid, -90);
+      }
+    }
+
+    return { topY, barX };
+  };
+
+  // Recursive orthogonal upward tree drawer
+  const drawnNodeIds = new Set<string>();
+
+  const drawSubtree = (
+    node: BuilderNode,
+    anchorX: number,
+    baseY: number,
+    incomingRun: SimplifiedRun | null,
+    isRootLevel = false,
+    preferredCombSide: 'right' | 'left' = 'right'
+  ): void => {
+    if (drawnNodeIds.has(node.id)) return;
+    drawnNodeIds.add(node.id);
+
+    if (node.kind === 'compteur') {
+      // Entry source laid horizontally on the right feeding into the first downstream node (matching croquis)
+      const r0 = runsByFromPort.get(`${node.id}:0`);
+      const nextNode = r0?.toNodeId ? nodeById.get(r0.toNodeId) : undefined;
+      if (nextNode && nextNode.kind === 'collecteur') {
+        const ways = Math.max(2, Math.min(8, Math.round(nextNode.ways || 4)));
+        const barW = Math.max(2, ways - 1) * WAY_PITCH_X + 70;
+        const barLeft = anchorX - barW / 2;
+        const barRight = barLeft + barW;
+        const meterX = barRight + 135;
+        const meterY = baseY;
+        const lid = r0 ? lineIdByRun.get(r0) : undefined;
+
+        // Horizontal entry stub from Compteur on the right to the main collector right end
+        pushPipe(node.water, [
+          [meterX, meterY],
+          [barRight, meterY],
+        ], lid);
+        pushValve(barRight + 30, meterY);
+        registerCompteurOutlet(node, meterX, meterY);
+        pushText(meterX + 14, meterY + 5, node.label || 'Compteur', 0);
+        if (r0 && r0.totalMeters > 0) {
+          pushText(barRight + 44, meterY - 12, shortLineToken(r0), 0);
+        }
+        drawSubtree(nextNode, anchorX, baseY, r0 || null, true);
+        return;
+      }
+
+      // General root meter (no immediate collector)
+      const meterX = anchorX;
+      const meterY = baseY;
+      registerCompteurOutlet(node, meterX, meterY);
+      pushText(meterX - 20, meterY + 30, node.label || 'Compteur', 0);
+      if (r0) {
+        const lid = lineIdByRun.get(r0);
+        const targetX = nextNode ? meterX + 190 : meterX + 160;
+        pushPipe(node.water, [
+          [meterX, meterY],
+          [targetX, meterY],
+        ], lid);
+        pushValve(meterX + 55, meterY);
+        if (r0.totalMeters > 0) {
+          pushText(meterX + 75, meterY - 12, shortLineToken(r0), 0);
+        }
+        if (nextNode) {
+          drawSubtree(nextNode, targetX, meterY, r0, true);
+        }
+      }
+      return;
+    }
+
+    if (node.kind === 'raccord') {
+      if (node.terminalType === 'chauffe_eau') {
+        const ceX = anchorX;
+        const ceY = baseY - 10;
+        registerRaccordOutlet(node, ceX, ceY);
+        pushText(ceX - 15, ceY - 14, node.label || 'Ch. E', 0);
+        const hotRun = runsByFromPort.get(`${node.id}:0`);
+        if (hotRun) {
+          const lid = lineIdByRun.get(hotRun);
+          const hotTarget = hotRun.toNodeId ? nodeById.get(hotRun.toNodeId) : undefined;
+          const nextY = baseY - LEVEL_RISE_Y;
+          pushPipe('c', [
+            [ceX + 15, ceY],
+            [ceX + 15, nextY],
+          ], lid);
+          if (hotRun.totalMeters > 0) {
+            pushText(ceX + 28, (ceY + nextY) / 2, shortLineToken(hotRun), -90);
+          }
+          if (hotTarget) {
+            drawSubtree(hotTarget, ceX + 15, nextY, hotRun, false);
+          }
+        }
+        return;
+      }
+
+      // Simple terminal leaf drawn directly above
+      if (incomingRun) {
+        registerRaccordOutlet(node, anchorX, baseY);
+        const lbl = `${shortFixtureLabel(node)} ${shortLineToken(incomingRun)}`;
+        pushText(anchorX + 14, baseY + 5, lbl, 0);
+      } else {
+        registerRaccordOutlet(node, anchorX, baseY);
+        pushText(anchorX + 14, baseY + 5, shortFixtureLabel(node), 0);
+      }
+      return;
+    }
+
+    if (node.kind === 'te') {
+      const r0 = runsByFromPort.get(`${node.id}:0`);
+      const r1 = runsByFromPort.get(`${node.id}:1`);
+      const jx = anchorX;
+      const jy = baseY;
+      // Straight continuation goes UP
+      if (r0) {
+        const lid0 = lineIdByRun.get(r0);
+        const upY = jy - LEVEL_RISE_Y;
+        pushPipe(r0.water, [
+          [jx, jy],
+          [jx, upY],
+        ], lid0);
+        if (r0.valveIds.length > 0) pushValve(jx, jy - 35);
+        if (r0.totalMeters > 0) pushText(jx - 12, jy - 65, shortLineToken(r0), -90);
+        const t0 = r0.toNodeId ? nodeById.get(r0.toNodeId) : undefined;
+        if (t0) drawSubtree(t0, jx, upY, r0, false, 'right');
+      }
+      // Side branch goes RIGHT cleanly at 90°
+      if (r1) {
+        const lid1 = lineIdByRun.get(r1);
+        const rightX = jx + 190;
+        pushPipe(r1.water, [
+          [jx, jy],
+          [rightX, jy],
+        ], lid1);
+        if (r1.valveIds.length > 0) pushValve(jx + 35, jy);
+        if (r1.totalMeters > 0) pushText(jx + 60, jy - 10, shortLineToken(r1), 0);
+        const t1 = r1.toNodeId ? nodeById.get(r1.toNodeId) : undefined;
+        if (t1) {
+          if (t1.kind === 'raccord' && t1.terminalType !== 'chauffe_eau') {
+            drawFixtureLeaf(t1, r1, jx, jy, rightX, jy, 'right');
+          } else {
+            drawSubtree(t1, rightX, jy, r1, false, 'right');
+          }
+        }
+      }
+      return;
+    }
+
+    if (node.kind === 'collecteur') {
+      const colId = `b3d-c-${node.id}`;
+      const ways = Math.max(2, Math.min(8, Math.round(node.ways || 4)));
+      const useComb = !isRootLevel && !pairedHotByColdColId.has(node.id) && isTerminalCombCollector(node);
+
+      if (useComb) {
+        drawVerticalCombCollector(node, anchorX, baseY, incomingRun, preferredCombSide);
+        return;
+      }
+
+      // Horizontal distribution bus bar (just like the main bottom collector and top étage bar in the croquis!)
+      const pairedHot = pairedHotByColdColId.get(node.id);
+      const activeChildren = getChildRuns(node).filter(
+        (cr) => !skipRunKeys.has(`${node.id}:${cr.portIndex}`)
+      );
+
+      // Compute clean horizontal positions for each way 0..ways-1
+      const wayWidth = activeChildren.reduce((acc, cr) => {
+        if (!cr.run.toNodeId) return acc + 85;
+        return acc + Math.max(150, estimateSubtreeWidth(cr.run.toNodeId));
+      }, 0);
+      const barSpan = Math.max((ways - 1) * WAY_PITCH_X, Math.min(880, wayWidth > 0 ? wayWidth : (ways - 1) * WAY_PITCH_X));
+      const barLeft = anchorX - barSpan / 2;
+      const barRight = barLeft + barSpan;
+      const barY = baseY;
+
+      pushPipe(node.water, [
+        [barLeft - 30, barY],
+        [barRight + 30, barY],
+      ]);
+
+      // Integrated valve positions evenly spaced along the bar
+      const valveXs: number[] = [];
+      for (let w = 0; w < ways; w++) {
+        const vx = ways === 1 ? anchorX : barLeft + (w * barSpan) / (ways - 1);
+        valveXs.push(vx);
+        if (node.integratedValves !== false) {
+          pushValve(vx, barY, colId);
+        }
+      }
+
+      // Manifold title cleanly below bar (matches "Collecteur 5 voies" in the croquis)
+      const colRawLbl = (node.label || 'Collecteur').trim();
+      const colTitle = /\bvoies?\b/i.test(colRawLbl)
+        ? colRawLbl.replace(/\b\d+\s*voies?\b/i, `{#${colId}} voies`)
+        : `${colRawLbl} ({#${colId}} voies)`;
+      pushText(barLeft + 10, barY + 34, colTitle, 0);
+
+      // If this main cold collector has a paired chauffe-eau + hot collector bar:
+      // draw the RED hot bus bar parallel slightly ABOVE the cold bar, and put Ch. E on the LEFT (exact croquis pattern!)
+      let riserBaseY = barY - LEVEL_RISE_Y;
+      if (pairedHot) {
+        const { ceNode, ceInRun, hotRun, hotColNode } = pairedHot;
+        const hotColId = `b3d-c-${hotColNode.id}`;
+        const hotWays = Math.max(2, Math.min(8, Math.round(hotColNode.ways || 3)));
+        const hotBarY = barY - HOT_BUS_GAP_Y;
+        const hotBarLeft = barLeft + 35;
+        const hotBarRight = Math.min(barRight - 20, hotBarLeft + Math.max(180, (hotWays - 1) * WAY_PITCH_X + 30));
+        const hotBarSpan = Math.max(80, hotBarRight - hotBarLeft);
+        const ceX = barLeft - 185;
+        const ceColdY = barY - 110;
+        const ceHotY = ceColdY - 22;
+
+        // Cold feed from main collector left end → left & up to Ch. E
+        const ceWayIdx = getChildRuns(node).find((c) => c.run === ceInRun)?.portIndex ?? 0;
+        const ceValveX = valveXs[Math.min(ceWayIdx, valveXs.length - 1)] ?? barLeft;
+        const ceInLid = lineIdByRun.get(ceInRun);
+        pushPipe('f', [
+          [ceValveX, barY],
+          [ceValveX, ceColdY],
+          [ceX, ceColdY],
+        ], ceInLid);
+        if (ceInRun.totalMeters > 0) {
+          pushText((ceValveX + ceX) / 2 - 20, ceColdY + 18, shortLineToken(ceInRun), 0);
+        }
+
+        // Chauffe-eau marker + label (exact left-side placement like "Ch. E" in the croquis!)
+        registerRaccordOutlet(ceNode, ceX, ceColdY);
+        pushText(ceX - 115, ceColdY + 5, ceNode.label || 'Ch. E', 0);
+
+        // Hot departure: red line leaves Ch. E horizontally RIGHT then drops straight into red hot bus bar!
+        const hotLid = lineIdByRun.get(hotRun);
+        pushPipe('c', [
+          [ceX, ceHotY],
+          [hotBarLeft - 45, ceHotY],
+          [hotBarLeft - 45, hotBarY],
+          [hotBarRight + 20, hotBarY],
+        ], hotLid);
+        pushValve(hotBarLeft - 45, hotBarY);
+        if (hotRun.totalMeters > 0) {
+          pushText((ceX + hotBarLeft - 45) / 2 - 16, ceHotY - 10, shortLineToken(hotRun), 0);
+        }
+
+        // Hot collector valves + label
+        drawnNodeIds.add(ceNode.id);
+        drawnNodeIds.add(hotColNode.id);
+        for (let hw = 0; hw < hotWays; hw++) {
+          const hx = hotWays === 1 ? (hotBarLeft + hotBarRight) / 2 : hotBarLeft + (hw * hotBarSpan) / (hotWays - 1);
+          if (hotColNode.integratedValves !== false) {
+            pushValve(hx, hotBarY, hotColId);
+          }
+          const hRun = runsByFromPort.get(`${hotColNode.id}:${hw}`);
+          if (hRun) {
+            const hLid = lineIdByRun.get(hRun);
+            const hTarget = hRun.toNodeId ? nodeById.get(hRun.toNodeId) : undefined;
+            const hTopY = hotBarY - 140;
+            if (hTarget && hTarget.kind === 'raccord') {
+              drawFixtureLeaf(hTarget, hRun, hx, hotBarY, hx + 45, hTopY, 'up');
+            } else if (hTarget) {
+              pushPipe('c', [
+                [hx, hotBarY],
+                [hx, hTopY - 40],
+              ], hLid);
+              drawSubtree(hTarget, hx, hTopY - 40, hRun, false, 'right');
+            } else {
+              pushPipe('c', [
+                [hx, hotBarY],
+                [hx, hotBarY - 65],
+              ], hLid);
+              if (hRun.totalMeters > 0) {
+                pushText(hx + 12, hotBarY - 26, shortLineToken(hRun), -90);
+              }
+            }
+          }
+        }
+        pushText(hotBarRight + 28, hotBarY + 5, `EC {#${hotColId}} voies`, 0);
+        riserBaseY = barY - LEVEL_RISE_Y - 50;
+      }
+
+      // Distribute child risers cleanly straight UP from their respective valves
+      const riserStep = activeChildren.length > 1 ? Math.max(130, Math.min(240, barSpan / Math.max(1, activeChildren.length - 1))) : 0;
+      const clusterLeft = anchorX - ((activeChildren.length - 1) * riserStep) / 2;
+
+      activeChildren.forEach((cr, idx) => {
+        const vx = cr.portIndex < ways ? valveXs[cr.portIndex] : barRight + 30;
+        const target = cr.run.toNodeId ? nodeById.get(cr.run.toNodeId) : undefined;
+        const lid = lineIdByRun.get(cr.run);
+        const destX = activeChildren.length === 1 ? vx : clusterLeft + idx * riserStep;
+        const branchSide: 'left' | 'right' = idx === 0 && activeChildren.length >= 2 ? 'left' : 'right';
+
+        if (!target) {
+          // Open tube stub / auto-routed dual-water run
+          const stubTopY = barY - 120;
+          pushPipe(cr.run.water, [
+            [vx, barY],
+            [vx, stubTopY],
+          ], lid);
+          if (cr.run.connectsToFixture) {
+            const fx = nodeById.get(cr.run.connectsToFixture.nodeId);
+            pushText(vx + 10, stubTopY - 8, `${fx ? shortFixtureLabel(fx) : 'Racc.'} ${shortLineToken(cr.run)}`, 0);
+          } else {
+            pushText(vx - 10, stubTopY + 55, shortLineToken(cr.run), -90);
+          }
+          return;
+        }
+
+        // Stagger vertical height slightly for simple leaf branches so labels never collide
+        const isLeaf = target.kind === 'raccord' && target.terminalType !== 'chauffe_eau';
+        const destY = isLeaf
+          ? riserBaseY - (idx % 3) * 52
+          : riserBaseY - 40;
+
+        if (isLeaf) {
+          // Clean orthogonal L-riser straight up to horizontal stub pointing cleanly toward its label (croquis style!)
+          const stubX = vx + (branchSide === 'left' ? -68 : 68);
+          pushPipe(cr.run.water, [
+            [vx, barY],
+            [vx, destY],
+            [stubX, destY],
+          ], lid);
+          if (cr.run.valveIds.length > 0) pushValve(vx, (barY + destY) / 2);
+          if (cr.run.totalMeters > 0) {
+            const labelY = Math.min(barY - (barY - destY) * 0.62, destY + 75);
+            pushText(vx - 10, labelY, shortLineToken(cr.run), -90);
+          }
+          registerRaccordOutlet(target, stubX, destY);
+          const lbl = `${shortFixtureLabel(target)}${isDualWaterFixture(target.terminalType) ? ' (1C+1F)' : ''}`;
+          if (isDualWaterFixture(target.terminalType)) {
+            const otherCol: 'f' | 'c' = target.water === 'f' ? 'c' : 'f';
+            pushPipe(otherCol, [
+              [stubX, destY - 12],
+              [stubX + (branchSide === 'left' ? 40 : -40), destY - 12],
+            ]);
+          }
+          if (branchSide === 'left') {
+            const approxW = Math.min(180, Math.max(70, lbl.length * 7.2));
+            pushText(stubX - approxW - 8, destY + 5, lbl, 0);
+          } else {
+            pushText(stubX + 12, destY + 5, lbl, 0);
+          }
+        } else {
+          // Clean riser up to sub-collector or tee
+          pushPipe(cr.run.water, [
+            [vx, barY],
+            [vx, barY - 45],
+            [destX, barY - 45],
+            [destX, destY],
+          ], lid);
+          if (cr.run.valveIds.length > 0) pushValve(destX, (barY - 45 + destY) / 2);
+          if (cr.run.totalMeters > 0) {
+            pushText(destX - 10, (barY - 45 + destY) / 2 + 14, shortLineToken(cr.run), -90);
+          }
+          drawSubtree(target, destX, destY, cr.run, false, branchSide);
+        }
+      });
+    }
+  };
+
+  // Layout each independent root side by side cleanly
+  let cursorX = 580;
+  roots.forEach((root, idx) => {
+    const startX = idx === 0 ? cursorX : cursorX + 360;
+    drawSubtree(root, startX, 740, null, true, 'right');
+    cursorX = startX + estimateSubtreeWidth(root.id) * 0.65;
   });
 
-  let minU = Infinity;
-  let maxU = -Infinity;
-  let minV = Infinity;
-  let maxV = -Infinity;
-  const track = (p: Vec3Tuple) => {
-    const { u, v } = rawProject(p);
-    if (u < minU) minU = u;
-    if (u > maxU) maxU = u;
-    if (v < minV) minV = v;
-    if (v > maxV) maxV = v;
+  // Normalize & fit drawn schematic elements cleanly into the 1400x980 sheet (leaving space for the top-left legend)
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  const expandBox = (x: number, y: number) => {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
   };
-  for (const pl of layout.placements) {
-    track(pl.start);
-    track(pl.end);
-    for (const port of pl.ports) track(port.pos);
+  for (const el of rawEls) {
+    if (el.t === 'p') {
+      el.p.forEach(([x, y]) => expandBox(x, y));
+    } else if (el.t === 'v') {
+      expandBox(el.x, el.y);
+    } else if (el.t === 't') {
+      expandBox(el.x, el.y);
+      // Account roughly for horizontal/vertical text extent
+      if (el.r === -90) {
+        expandBox(el.x, el.y - Math.min(180, el.s.length * 6));
+      } else {
+        expandBox(el.x + Math.min(200, el.s.length * 6.8), el.y);
+      }
+    }
   }
-  if (!Number.isFinite(minU)) {
-    minU = -1; maxU = 1; minV = -1; maxV = 1;
+  if (!Number.isFinite(minX)) {
+    minX = 0; maxX = 1000; minY = 0; maxY = 700;
   }
 
-  const spanU = Math.max(0.5, maxU - minU);
-  const spanV = Math.max(0.5, maxV - minV);
-  const padX = 140;
-  const padTop = 150;
-  const padBottom = 140;
-  const usableW = 1400 - padX * 2;
-  const usableH = 980 - padTop - padBottom;
-  const scale = Math.min(usableW / spanU, usableH / spanV);
-  const offsetX = padX + (usableW - spanU * scale) / 2;
-  const offsetY = padTop + (usableH - spanV * scale) / 2;
+  const contentW = Math.max(200, maxX - minX);
+  const contentH = Math.max(200, maxY - minY);
+  const targetLeft = 100;
+  const targetTop = 145;
+  const usableW = 1200;
+  const usableH = 740;
+  const scale = Math.min(1.08, usableW / contentW, usableH / contentH);
+  const offX = targetLeft + (usableW - contentW * scale) / 2;
+  const offY = targetTop + (usableH - contentH * scale) / 2;
 
-  const to2d = (p: Vec3Tuple): [number, number] => {
-    const { u, v } = rawProject(p);
-    const sx = Math.round((offsetX + (u - minU) * scale) / 5) * 5;
-    const sy = Math.round((offsetY + (v - minV) * scale) / 5) * 5;
-    return [sx, sy];
-  };
+  const tx = (x: number) => snap5(offX + (x - minX) * scale);
+  const ty = (y: number) => snap5(offY + (y - minY) * scale);
 
   const elements: SchemaElement[] = [
+    // Exact same clean top-left legend as the original croquis
+    { t: 'p', c: 'f', p: [[60, 40], [110, 40]] },
+    { t: 't', x: 120, y: 45, s: 'Eau froide', r: 0 },
+    { t: 'p', c: 'c', p: [[60, 70], [110, 70]] },
+    { t: 't', x: 120, y: 75, s: 'Eau chaude', r: 0 },
+    { t: 'v', x: 85, y: 100 },
+    { t: 't', x: 120, y: 105, s: 'Vanne', r: 0 },
     {
       t: 't',
-      x: 60,
-      y: 62,
-      s: `Schéma issu de Création 3D — ${network.name} (${bom.totalMeters} m)`,
-      r: 0,
-    },
-    {
-      t: 't',
-      x: 60,
-      y: 92,
-      s: `Bleu = eau froide · Rouge = eau chaude · Cliquez un tronçon ou un point pour modifier`,
+      x: 300,
+      y: 52,
+      s: `Schéma issu de Création 3D — ${network.name} (schéma de principe simplifié)`,
       r: 0,
     },
   ];
 
-  const lines: WaterLine[] = [];
-  const collectors: Collector[] = [];
-  const outlets: OutletPoint[] = [];
-
-  // Pre-build WaterLine entries per tube so each 2D pipe links to its real measured line
-  const lineIdByNode = new Map<string, string>();
-  let pipeCount = 0;
-
-  for (const pl of layout.placements) {
-    const n = pl.node;
-    if (n.kind === 'tube') {
-      const lid = `b3d-l-${n.id}`;
-      lineIdByNode.set(n.id, lid);
-      lines.push({
-        id: lid,
-        n: n.label || `Tube Ø${n.diameter}`,
-        d: normalizeCatalogDiameter(n.diameter),
-        m: Math.round((Number(n.lengthM) || 0) * 100) / 100,
-        ce: 0,
-        cr: 0,
-        te: 0,
-        tr: 0,
-        crd: '',
-        trd: '',
-        finish: n.finish || 'gaine',
+  for (const el of rawEls) {
+    if (el.t === 'p') {
+      elements.push({
+        ...el,
+        p: el.p.map(([x, y]) => [tx(x), ty(y)] as [number, number]),
       });
-    } else if (n.kind === 'collecteur') {
-      const ways = Math.max(2, Math.min(8, Math.round(n.ways || 4)));
-      collectors.push({
-        id: `b3d-c-${n.id}`,
-        n: n.label || `Collecteur ${ways} voies`,
-        v: ways,
-        d: normalizeCatalogDiameter(n.diameter),
-        f: n.water === 'c' ? 'chaud' : 'froid',
-        q: 1,
+    } else if (el.t === 'v') {
+      elements.push({
+        ...el,
+        x: tx(el.x),
+        y: ty(el.y),
+      });
+    } else {
+      elements.push({
+        ...el,
+        x: tx(el.x),
+        y: ty(el.y),
       });
     }
   }
 
-  for (const pl of layout.placements) {
-    const n = pl.node;
-    const p0 = to2d(pl.start);
-    const p1 = to2d(pl.end);
-
-    if (n.kind === 'tube') {
-      const lid = lineIdByNode.get(n.id);
-      elements.push({ t: 'p', c: n.water, p: [p0, p1], l: lid });
-      pipeCount++;
-      const mx = Math.round((p0[0] + p1[0]) / 2);
-      const my = Math.round((p0[1] + p1[1]) / 2);
-      const vertical = Math.abs(p1[1] - p0[1]) > Math.abs(p1[0] - p0[0]);
-      elements.push({
-        t: 't',
-        x: vertical ? mx + 12 : mx - 28,
-        y: vertical ? my : my - 10,
-        s: `${n.lengthM ?? 1} m Ø${n.diameter}`,
-        r: 0,
-      });
-    } else if (n.kind === 'coude') {
-      const pid = n.parentId;
-      if (pid && lineIdByNode.has(pid)) {
-        const parentLine = lines.find((l) => l.id === lineIdByNode.get(pid));
-        if (parentLine) {
-          if (n.reducedTo && n.reducedTo !== n.diameter) {
-            parentLine.cr += 1;
-            parentLine.crd = `${normalizeCatalogDiameter(n.diameter)}×${normalizeCatalogDiameter(n.reducedTo)}`;
-          } else {
-            parentLine.ce += 1;
-          }
-        }
-      }
-      elements.push({ t: 'p', c: n.water, p: [p0, p1] });
-      pipeCount++;
-    } else if (n.kind === 'te') {
-      const pid = n.parentId;
-      if (pid && lineIdByNode.has(pid)) {
-        const parentLine = lines.find((l) => l.id === lineIdByNode.get(pid));
-        if (parentLine) {
-          if (n.reducedTo && n.reducedTo !== n.diameter) {
-            parentLine.tr += 1;
-            parentLine.trd = `${normalizeCatalogDiameter(n.diameter)}×${normalizeCatalogDiameter(n.reducedTo)}×${normalizeCatalogDiameter(n.diameter)}`;
-          } else {
-            parentLine.te += 1;
-          }
-        }
-      }
-      elements.push({ t: 'p', c: n.water, p: [p0, p1] });
-      if (pl.ports[1]) {
-        const mid: [number, number] = [
-          Math.round((p0[0] + p1[0]) / 2),
-          Math.round((p0[1] + p1[1]) / 2),
-        ];
-        elements.push({ t: 'p', c: n.water, p: [mid, to2d(pl.ports[1].pos)] });
-      }
-      pipeCount++;
-    } else if (n.kind === 'vanne') {
-      elements.push({ t: 'p', c: n.water, p: [p0, p1] });
-      elements.push({
-        t: 'v',
-        x: Math.round((p0[0] + p1[0]) / 2),
-        y: Math.round((p0[1] + p1[1]) / 2),
-      });
-    } else if (n.kind === 'collecteur') {
-      const colId = `b3d-c-${n.id}`;
-      elements.push({ t: 'p', c: n.water, p: [p0, p1] });
-      const ways = Math.max(2, Math.min(8, Math.round(n.ways || 4)));
-      const vIn = DIR_VEC[pl.inDir];
-      pl.ports.slice(0, ways).forEach((port, idx) => {
-        const onSpine: Vec3Tuple = {
-          x: pl.start.x + vIn.x * (FITTING_LENGTH.collecteurInlet + idx * FITTING_LENGTH.collecteurPortPitch),
-          y: pl.start.y + vIn.y * (FITTING_LENGTH.collecteurInlet + idx * FITTING_LENGTH.collecteurPortPitch),
-          z: pl.start.z + vIn.z * (FITTING_LENGTH.collecteurInlet + idx * FITTING_LENGTH.collecteurPortPitch),
-        };
-        const sp = to2d(onSpine);
-        const pp = to2d(port.pos);
-        elements.push({ t: 'p', c: n.water, p: [sp, pp] });
-        if (n.integratedValves !== false) {
-          elements.push({ t: 'v', x: pp[0], y: pp[1], c: colId });
-        }
-      });
-      elements.push({
-        t: 't',
-        x: Math.min(p0[0], p1[0]) - 10,
-        y: Math.min(p0[1], p1[1]) - 24,
-        s: `${n.label} (Ø${n.diameter})`,
-        r: 0,
-      });
-    } else if (n.kind === 'compteur') {
-      const normD = normalizeCatalogDiameter(n.diameter);
-      const st = n.startType || 'compteur_m_20_27';
-      const isMale34 = st === 'compteur_m_20_27';
-      const isFem34 = st === 'compteur_f_20_27';
-      const presentType = isMale34 ? 'm_20_27' : isFem34 ? 'f_20_27' : 'f_26_34';
-      const adapterLabel = isMale34
-        ? `Raccord multicouche à sertir écrou tournant F Ø${normD} — 3/4" (20×27)`
-        : isFem34
-        ? `Raccord multicouche à sertir mâle Ø${normD} — 3/4" (20×27)`
-        : `Raccord multicouche à sertir mâle Ø${normD} — 1" (26×34)`;
-      const adapterCatalogId = isMale34
-        ? normD === '16'
-          ? 'rac-ecrou-16-2027'
-          : normD === '20'
-          ? 'rac-ecrou-20-2027'
-          : 'rac-ecrou-26-2027'
-        : isFem34
-        ? 'rac-male-26-2027'
-        : 'rac-male-26-2634';
-      elements.push({ t: 'p', c: n.water, p: [p0, p1] });
-      const oid = `b3d-o-${n.id}`;
-      const prevO = prevOutletById.get(oid);
-      const keepCustom = prevO && prevO.diameter === normD && prevO.presentType === presentType;
-      outlets.push({
-        id: oid,
-        name: n.label,
-        kind: 'alimentation',
-        water: n.water,
-        x: p0[0],
-        y: p0[1],
-        diameter: normD,
-        mounting: keepCustom ? prevO.mounting : 'apparent',
-        presentType,
-        presentStatus: keepCustom ? prevO.presentStatus : 'existant',
-        presentQty: keepCustom ? prevO.presentQty : 1,
-        ...(keepCustom && prevO.presentLabel ? { presentLabel: prevO.presentLabel } : {}),
-        ...(keepCustom && prevO.presentCatalogId ? { presentCatalogId: prevO.presentCatalogId } : {}),
-        adapterStatus: keepCustom ? prevO.adapterStatus : 'a_acheter',
-        adapterLabel: keepCustom ? prevO.adapterLabel : adapterLabel,
-        adapterQty: keepCustom ? prevO.adapterQty : 1,
-        adapterCatalogId: keepCustom ? prevO.adapterCatalogId : adapterCatalogId,
-        ...(keepCustom && prevO.notes ? { notes: prevO.notes } : {}),
-        configured: true,
-      });
-      elements.push({
-        t: 't',
-        x: p0[0] - 20,
-        y: p0[1] + 28,
-        s: n.label,
-        r: 0,
-      });
-    } else if (n.kind === 'raccord') {
-      const normD = normalizeCatalogDiameter(n.diameter);
-      const isCE = n.terminalType === 'chauffe_eau';
-      const isDual = isDualWaterFixture(n.terminalType);
-      const is34 = isCE || n.terminalType === 'raccord_f_20_27';
-      const defaultPresentType = is34 ? 'm_20_27' : 'm_15_21';
-      const defaultMounting = n.terminalType === 'applique_cloison' ? 'cloison_creuse' : 'apparent';
-      const adapterCatalogId = isCE
-        ? normD === '16'
-          ? 'rac-ecrou-16-2027'
-          : normD === '26'
-          ? 'rac-ecrou-26-2027'
-          : 'rac-ecrou-20-2027'
-        : n.terminalType === 'applique_cloison'
-        ? 'rac-cloison-16-1521'
-        : normD === '20'
-        ? 'rac-ecrou-20-1521'
-        : 'rac-ecrou-16-1521';
-      elements.push({ t: 'p', c: isCE ? 'f' : n.water, p: [p0, p1] });
-      if (isCE && pl.ports[0]) {
-        elements.push({ t: 'p', c: 'c', p: [p0, to2d(pl.ports[0].pos)] });
-      }
-      if (isDual) {
-        const secondPort = pl.ports.find((p) => p.role === 'fixture_target');
-        if (secondPort) {
-          const pSecond = to2d(secondPort.pos);
-          elements.push({ t: 'p', c: secondPort.water, p: [p1, pSecond] });
-        }
-      }
-      const oid = `b3d-o-${n.id}`;
-      const prevO = prevOutletById.get(oid);
-      const keepCustom = prevO && prevO.diameter === normD && prevO.mounting === defaultMounting;
-      outlets.push({
-        id: oid,
-        name: isCE ? `${n.label} (EF → EC)` : n.label,
-        kind: 'appareil',
-        water: isCE || isDual ? 'fc' : n.water,
-        x: p1[0],
-        y: p1[1],
-        diameter: normD,
-        mounting: keepCustom ? prevO.mounting : defaultMounting,
-        presentType: keepCustom ? prevO.presentType : defaultPresentType,
-        presentStatus: keepCustom ? prevO.presentStatus : 'fourni',
-        presentQty: keepCustom ? prevO.presentQty : isDual || isCE ? 2 : 1,
-        ...(keepCustom && prevO.presentLabel ? { presentLabel: prevO.presentLabel } : {}),
-        ...(keepCustom && prevO.presentCatalogId ? { presentCatalogId: prevO.presentCatalogId } : {}),
-        adapterStatus: keepCustom ? prevO.adapterStatus : 'a_acheter',
-        adapterLabel: keepCustom
-          ? prevO.adapterLabel
-          : isCE
-          ? `Raccord multicouche à sertir écrou tournant F Ø${normD} — 3/4" (20×27)`
-          : n.terminalType === 'applique_cloison'
-          ? `Kit applique cloison creuse multicouche Ø${normD} — 1/2" (15×21)`
-          : `Raccord multicouche à sertir écrou tournant F Ø${normD} — 1/2" (15×21)`,
-        adapterQty: keepCustom ? prevO.adapterQty : isDual || isCE ? 2 : 1,
-        adapterCatalogId: keepCustom ? prevO.adapterCatalogId : adapterCatalogId,
-        ...(keepCustom && prevO.notes ? { notes: prevO.notes } : {}),
-        configured: true,
-      });
-      elements.push({
-        t: 't',
-        x: p1[0] + 16,
-        y: p1[1] + 5,
-        s: isCE ? `${n.label} (EF→EC)` : isDual ? `${n.label} (1C+1F)` : n.label,
-        r: 0,
-      });
-    }
-  }
+  const transformedOutlets = outlets.map((o) => ({
+    ...o,
+    x: tx(o.x),
+    y: ty(o.y),
+  }));
 
   return {
     nextState: {
@@ -2644,19 +3455,20 @@ export function projectBuilderToSchema(
         L: [...manualLines, ...lines],
         C: [...manualCollectors, ...collectors],
         X: state.S.X,
-        O: [...manualOutlets, ...outlets],
+        O: [...manualOutlets, ...transformedOutlets],
         ok: state.S.ok,
       },
     },
     pipeCount,
     collectorCount: collectors.length,
-    outletCount: outlets.length,
+    outletCount: transformedOutlets.length,
   };
 }
 
 /**
  * Propagates edits made in the 2D schema / lines / collectors / outlets back into
  * the linked 3D BuilderNetwork (matched deterministically via b3d-l-*, b3d-c-*, b3d-o-* IDs).
+ * Collapsed schematic runs distribute edited meters proportionally across all 3D tubes in the run.
  * Returns null if no 3D node changed so callers avoid unnecessary re-renders or loops.
  */
 export function syncSchemaChangesToBuilder(
@@ -2667,15 +3479,16 @@ export function syncSchemaChangesToBuilder(
   if (prevBuilder.nodes.length === 0) return null;
 
   let changed = false;
+  const graph = buildSimplifiedGraph(prevBuilder);
 
-  // Map latest 2D records by linked 3D node id
-  const lineByNodeId = new Map<string, WaterLine>();
+  // Map latest 2D records by linked 3D ID
+  const lineByPrimaryTubeId = new Map<string, WaterLine>();
   const prevLineIds = new Set<string>();
   prevState.S.L.forEach((l) => {
     if (l.id.startsWith('b3d-l-')) prevLineIds.add(l.id.slice('b3d-l-'.length));
   });
   nextState.S.L.forEach((l) => {
-    if (l.id.startsWith('b3d-l-')) lineByNodeId.set(l.id.slice('b3d-l-'.length), l);
+    if (l.id.startsWith('b3d-l-')) lineByPrimaryTubeId.set(l.id.slice('b3d-l-'.length), l);
   });
 
   const colByNodeId = new Map<string, Collector>();
@@ -2692,18 +3505,18 @@ export function syncSchemaChangesToBuilder(
     if (o.id.startsWith('b3d-o-')) outletByNodeId.set(o.id.slice('b3d-o-'.length), o);
   });
 
-  const pipeWaterByNodeId = new Map<string, 'f' | 'c'>();
+  const pipeWaterByPrimaryTubeId = new Map<string, 'f' | 'c'>();
   nextState.D.forEach((el) => {
     if (el.t === 'p' && el.l && el.l.startsWith('b3d-l-')) {
-      pipeWaterByNodeId.set(el.l.slice('b3d-l-'.length), el.c);
+      pipeWaterByPrimaryTubeId.set(el.l.slice('b3d-l-'.length), el.c);
     }
   });
 
-  // Detect deletions of 3D-linked tubes or collectors in 2D
+  // Detect deletions of 3D-linked runs or collectors in 2D
   const toDelete = new Set<string>();
   prevBuilder.nodes.forEach((n) => {
-    if (!n.parentId) return; // Never delete root node from a 2D line/collector deletion
-    if (n.kind === 'tube' && prevLineIds.has(n.id) && !lineByNodeId.has(n.id)) {
+    if (!n.parentId) return;
+    if (n.kind === 'tube' && prevLineIds.has(n.id) && !lineByPrimaryTubeId.has(n.id)) {
       getDescendantIds(prevBuilder, n.id).forEach((id) => toDelete.add(id));
     }
     if (n.kind === 'collecteur' && prevColIds.has(n.id) && !colByNodeId.has(n.id)) {
@@ -2711,39 +3524,94 @@ export function syncSchemaChangesToBuilder(
     }
   });
 
-  const remaining =
+  // Precompute per-node tube updates from simplified runs (supports proportional length scaling)
+  const tubePatchById = new Map<
+    string,
+    {
+      lengthM?: number;
+      diameter?: BuilderDiameter;
+      finish?: TubeFinish;
+      water?: 'f' | 'c';
+      label?: string;
+    }
+  >();
+  const waterPatchById = new Map<string, 'f' | 'c'>();
+
+  for (const run of graph.runs) {
+    if (!run.primaryTubeId || toDelete.has(run.primaryTubeId)) continue;
+    const line = lineByPrimaryTubeId.get(run.primaryTubeId);
+    if (!line) continue;
+
+    const targetMeters = Math.max(0.02, Math.min(40, Math.round((Number(line.m) || 0) * 100) / 100));
+    const targetWater = pipeWaterByPrimaryTubeId.get(run.primaryTubeId) || run.water;
+    const targetFinish: TubeFinish = line.finish || run.finish || 'gaine';
+    const targetDia: BuilderDiameter = line.d;
+    const diaChanged = run.diameter !== targetDia;
+    const metersChanged = Math.abs(run.totalMeters - targetMeters) > 0.005;
+
+    const tubeNodes = run.tubeIds
+      .map((id) => graph.nodeById.get(id))
+      .filter((x): x is BuilderNode => Boolean(x));
+
+    if (metersChanged && tubeNodes.length > 0) {
+      const prevSum = tubeNodes.reduce((s, t) => s + Math.max(0.02, Number(t.lengthM) || 0), 0);
+      let remaining = targetMeters;
+      tubeNodes.forEach((t, idx) => {
+        const isLast = idx === tubeNodes.length - 1;
+        const share = isLast
+          ? Math.max(0.02, Math.round(remaining * 100) / 100)
+          : Math.max(
+              0.02,
+              Math.round(targetMeters * ((Math.max(0.02, Number(t.lengthM) || 0)) / Math.max(0.02, prevSum)) * 100) / 100
+            );
+        remaining = Math.max(0.02, remaining - share);
+        tubePatchById.set(t.id, { ...(tubePatchById.get(t.id) || {}), lengthM: share });
+      });
+    }
+
+    for (const t of tubeNodes) {
+      const patch = tubePatchById.get(t.id) || {};
+      if (diaChanged) patch.diameter = targetDia;
+      if ((t.finish || 'gaine') !== targetFinish) patch.finish = targetFinish;
+      if (t.water !== targetWater) patch.water = targetWater;
+      if (tubeNodes.length === 1 && line.n && t.label !== line.n) patch.label = line.n;
+      if (Object.keys(patch).length > 0) {
+        tubePatchById.set(t.id, patch);
+      }
+    }
+
+    if (targetWater !== run.water) {
+      for (const eid of run.elbowIds) waterPatchById.set(eid, targetWater);
+      for (const vid of run.valveIds) waterPatchById.set(vid, targetWater);
+    }
+  }
+
+  const remainingNodes =
     toDelete.size > 0
       ? prevBuilder.nodes.filter((n) => !toDelete.has(n.id))
       : prevBuilder.nodes;
   if (toDelete.size > 0) changed = true;
 
-  const nextNodes = remaining.map((n) => {
+  const nextNodes = remainingNodes.map((n) => {
     if (n.kind === 'tube') {
-      const line = lineByNodeId.get(n.id);
-      if (!line) return n;
-      const nextLen = Math.max(0.02, Math.min(40, Math.round((Number(line.m) || 0) * 100) / 100));
-      const nextDia: BuilderDiameter = line.d;
-      const nextFinish: TubeFinish = line.finish || n.finish || 'gaine';
-      const nextLabel = line.n || n.label;
-      const nextWater = pipeWaterByNodeId.get(n.id) || n.water;
-      const curDiaNorm = normalizeCatalogDiameter(n.diameter);
-      const diaChanged = curDiaNorm !== nextDia;
-      if (
-        (n.lengthM ?? 0) !== nextLen ||
-        diaChanged ||
-        (n.finish || 'gaine') !== nextFinish ||
-        n.label !== nextLabel ||
-        n.water !== nextWater
-      ) {
+      const patch = tubePatchById.get(n.id);
+      if (!patch) return n;
+      changed = true;
+      return {
+        ...n,
+        ...(patch.lengthM !== undefined ? { lengthM: patch.lengthM } : {}),
+        ...(patch.diameter !== undefined ? { diameter: patch.diameter } : {}),
+        ...(patch.finish !== undefined ? { finish: patch.finish } : {}),
+        ...(patch.water !== undefined ? { water: patch.water } : {}),
+        ...(patch.label !== undefined ? { label: patch.label } : {}),
+      };
+    }
+
+    if ((n.kind === 'coude' || n.kind === 'vanne') && waterPatchById.has(n.id)) {
+      const nw = waterPatchById.get(n.id)!;
+      if (n.water !== nw) {
         changed = true;
-        return {
-          ...n,
-          lengthM: nextLen,
-          diameter: diaChanged ? nextDia : n.diameter,
-          finish: nextFinish,
-          label: nextLabel,
-          water: nextWater,
-        };
+        return { ...n, water: nw };
       }
       return n;
     }
