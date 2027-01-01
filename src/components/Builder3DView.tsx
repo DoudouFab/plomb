@@ -8,6 +8,7 @@ import {
   ClipboardList,
   Layers,
   Link2,
+  MoreHorizontal,
   Plus,
   RotateCcw,
   ShoppingCart,
@@ -81,6 +82,8 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [activePortKey, setActivePortKey] = useState<string | null>(null);
   const [dockOpen, setDockOpen] = useState(true);
+  const [editingNode, setEditingNode] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showBomModal, setShowBomModal] = useState(false);
   const [showBlankModal, setShowBlankModal] = useState(false);
   const [addKind, setAddKind] = useState<AddKind>('tube');
@@ -158,11 +161,16 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
 
   // Pick handler invoked from 3D raycast
   onPickRef.current = (nodeId, portKey) => {
+    setShowMoreMenu(false);
     if (portKey) {
       const target = layout.fixtureTargets.find((p) => `${p.nodeId}:${p.portIndex}` === portKey);
       if (target) {
         setRouteTargetKey(portKey);
         setSelectedNodeId(target.nodeId);
+        setEditingNode(false);
+        setWaterType(target.water);
+        const matchOpen = layout.openPorts.find((p) => p.water === target.water);
+        if (matchOpen) setActivePortKey(`${matchOpen.nodeId}:${matchOpen.portIndex}`);
         setDockOpen(true);
         return;
       }
@@ -170,12 +178,14 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       if (open) {
         setActivePortKey(portKey);
         setSelectedNodeId(null);
+        setEditingNode(false);
         setDockOpen(true);
         return;
       }
     }
     if (nodeId) {
       setSelectedNodeId(nodeId);
+      setEditingNode(true);
       const pl = layout.byId.get(nodeId);
       const freePort = pl?.ports.find((p) => p.role !== 'fixture_target' && !p.occupiedById);
       if (freePort) {
@@ -184,12 +194,17 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       setDockOpen(true);
     } else {
       setSelectedNodeId(null);
+      setEditingNode(false);
     }
   };
 
-  // Keyboard shortcut H to toggle bottom dock
+  // Keyboard shortcut H to toggle bottom dock, Escape to close menu/edit
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowMoreMenu(false);
+        return;
+      }
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       if (e.key.toLowerCase() === 'h') {
@@ -224,7 +239,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     renderer.toneMappingExposure = 1.08;
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.setSize(mount.clientWidth || 800, mount.clientHeight || 520);
     mount.appendChild(renderer.domElement);
 
@@ -521,6 +536,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     setHistory((h) => h.slice(0, -1));
     setNetwork(prev);
     setSelectedNodeId(null);
+    setEditingNode(false);
   };
 
   const handleAddPiece = () => {
@@ -629,6 +645,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     const nextNet = { ...network, nodes: [...network.nodes, node] };
     commitNetwork(nextNet);
     setSelectedNodeId(id);
+    setEditingNode(false);
 
     if (node.kind === 'raccord' && node.terminalType === 'chauffe_eau') {
       // Automatically jump onto the mandatory hot-water outlet (Sortie EC)
@@ -683,12 +700,14 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     if (!activePort || matchingFixtureTargets.length === 0) return;
     const chosen =
       matchingFixtureTargets.find((m) => m.key === routeTargetKey) || matchingFixtureTargets[0];
-    const { nodes: routedNodes, totalMeters, elbowCount } = buildAutoRouteNodes(
+    const { nodes: routedNodes, totalMeters, elbowCount, followedCompanion } = buildAutoRouteNodes(
       activePort,
       chosen.port,
       tubeDia,
       tubeFinish,
-      chosen.label
+      chosen.label,
+      network,
+      layout
     );
     const nextNet = { ...network, nodes: [...network.nodes, ...routedNodes] };
     commitNetwork(nextNet);
@@ -700,8 +719,13 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     const nextSameWater = nextLayout.openPorts.find((p) => p.water === chosen.port.water);
     setActivePortKey(nextSameWater ? `${nextSameWater.nodeId}:${nextSameWater.portIndex}` : null);
     setRouteTargetKey('');
+    const companionLabel = followedCompanion
+      ? chosen.port.water === 'c'
+        ? ' (suit le tracé froid)'
+        : ' (suit le tracé chaud)'
+      : '';
     setRouteNotice(
-      `Raccordé à ${chosen.label} : ${totalMeters} m + ${elbowCount} coude${elbowCount > 1 ? 's' : ''} placés`
+      `Raccordé à ${chosen.label}${companionLabel} : ${totalMeters} m + ${elbowCount} coude${elbowCount > 1 ? 's' : ''}`
     );
   };
 
@@ -722,6 +746,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       nodes: network.nodes.filter((n) => !toRemove.has(n.id)),
     });
     setSelectedNodeId(null);
+    setEditingNode(false);
     setActivePortKey(parentPortKey);
   };
 
@@ -744,261 +769,260 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       {/* Isolated WebGL canvas container */}
       <div ref={mountRef} className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing" />
 
-      {/* Minimal Top-Left Spec & Camera Bar (solid surface, zero backdrop-filter over WebGL) */}
-      <div className="absolute top-3 left-3 right-3 sm:right-auto z-10 flex flex-wrap items-center gap-2 max-w-[96vw]">
-        <div className="bg-white border border-slate-200 rounded-lg shadow-sm px-3 py-1.5 flex items-center gap-2.5 text-xs">
-          <span className="font-semibold text-[#0F2F57] whitespace-nowrap">
+      {/* Clean single-row top bar (solid surface, zero backdrop-filter over WebGL) */}
+      <div className="pointer-events-none absolute top-3 left-3 right-3 z-20 flex items-center justify-between gap-2">
+        {/* Top-left: title + compact summary + undo */}
+        <div className="pointer-events-auto inline-flex items-center gap-2 bg-white border border-slate-200 rounded-lg shadow-sm pl-3 pr-1.5 py-1.5 max-w-[60vw]">
+          <span className="text-xs font-semibold text-[#0F2F57] whitespace-nowrap">
             Création 3D
           </span>
-          <span className="text-slate-300">|</span>
-          <span className="font-mono tabular-nums text-slate-600 whitespace-nowrap">
-            {bom.totalMeters} m · {bom.collectorCount} coll. · {bom.elbowCount} coudes · {bom.teeCount} tés
+          <span className="hidden sm:inline text-xs text-slate-300" aria-hidden="true">·</span>
+          <span className="hidden sm:inline text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap truncate">
+            {bom.totalMeters} m · {bom.collectorCount} coll. · {bom.elbowCount} coudes
           </span>
+          <button
+            type="button"
+            onClick={handleUndo}
+            disabled={history.length === 0}
+            className="ml-0.5 inline-flex items-center justify-center w-6 h-6 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md disabled:opacity-30 cursor-pointer transition-colors"
+            title="Annuler la dernière action"
+            aria-label="Annuler"
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+          </button>
         </div>
 
-        <div className="inline-flex items-center bg-white border border-slate-200 rounded-lg shadow-sm p-0.5">
-          {(
-            [
-              ['iso', 'Iso'],
-              ['front', 'Face'],
-              ['top', 'Dessus'],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => frameCamera(id)}
-              className="px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 rounded-md cursor-pointer whitespace-nowrap"
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <div className="inline-flex items-center bg-white border border-slate-200 rounded-lg shadow-sm p-0.5 gap-0.5">
+        {/* Top-right: primary action + Liste + overflow menu */}
+        <div className="pointer-events-auto relative inline-flex items-center gap-1 bg-white border border-slate-200 rounded-lg shadow-sm p-1">
           <button
             type="button"
             onClick={() => onProjectToSchema(network)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-[#174A86] hover:bg-[#123c6e] rounded-md cursor-pointer whitespace-nowrap"
-            title="Transcrire tout le chemin 3D vers l’onglet Schéma 2D"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-white bg-[#174A86] hover:bg-[#123c6e] rounded-md cursor-pointer whitespace-nowrap transition-colors"
+            title="Transcrire le chemin 3D vers le schéma 2D"
           >
             <Layers className="w-3.5 h-3.5" />
-            → Schéma 2D
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowBomModal(true)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#174A86] hover:bg-slate-100 rounded-md cursor-pointer whitespace-nowrap"
-          >
-            <ClipboardList className="w-3.5 h-3.5" />
-            Liste 3D ({bom.items.length})
+            <span className="hidden sm:inline">Schéma 2D</span>
+            <span className="sm:hidden">2D</span>
           </button>
           <button
             type="button"
             onClick={() => {
-              commitNetwork(createStarterNetwork());
-              setSelectedNodeId(null);
-              setActivePortKey('n-col-ec:0');
-              setWaterType('c');
-              setTimeout(() => frameCamera('iso'), 40);
+              setShowMoreMenu(false);
+              setShowBomModal(true);
             }}
-            className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 rounded-md cursor-pointer whitespace-nowrap"
-            title="Recharger l'exemple compteur → collecteur EF → chauffe-eau → collecteur EC"
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 rounded-md cursor-pointer whitespace-nowrap transition-colors"
+            title="Voir la liste de matériel 3D"
           >
-            Exemple
+            <ClipboardList className="w-3.5 h-3.5 text-[#174A86]" />
+            <span>Liste</span>
+            <span className="font-mono tabular-nums text-slate-400">{bom.items.length}</span>
           </button>
           <button
             type="button"
-            onClick={() => setShowBlankModal(true)}
-            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 rounded-md cursor-pointer whitespace-nowrap"
-            title="Commencer un nouveau réseau vierge"
+            onClick={() => setShowMoreMenu((v) => !v)}
+            className={`inline-flex items-center justify-center w-7 h-7 rounded-md cursor-pointer transition-colors ${
+              showMoreMenu ? 'bg-slate-100 text-slate-900' : 'text-slate-600 hover:bg-slate-100'
+            }`}
+            aria-label="Plus d’options"
+            aria-expanded={showMoreMenu}
           >
-            <RotateCcw className="w-3 h-3" />
-            Vierge
+            <MoreHorizontal className="w-4 h-4" />
           </button>
+
+          {showMoreMenu && (
+            <div className="absolute right-0 top-full mt-1.5 w-48 bg-white border border-slate-200 rounded-lg shadow-lg py-1 z-30">
+              <button
+                type="button"
+                onClick={() => {
+                  commitNetwork(createStarterNetwork());
+                  setSelectedNodeId(null);
+                  setEditingNode(false);
+                  setActivePortKey('n-col-ec:0');
+                  setWaterType('c');
+                  setShowMoreMenu(false);
+                  setTimeout(() => frameCamera('iso'), 40);
+                }}
+                className="w-full text-left px-3 py-2 text-xs text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Charger l’exemple
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMoreMenu(false);
+                  setShowBlankModal(true);
+                }}
+                className="w-full text-left px-3 py-2 text-xs text-slate-700 hover:bg-slate-50 inline-flex items-center gap-2 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
+                Nouveau réseau vierge
+              </button>
+              <div className="my-1 border-t border-slate-100 sm:hidden" />
+              <div className="flex items-center justify-around px-2 py-1 sm:hidden">
+                {(
+                  [
+                    ['iso', 'Iso'],
+                    ['front', 'Face'],
+                    ['top', 'Dessus'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      frameCamera(id);
+                      setShowMoreMenu(false);
+                    }}
+                    className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 rounded cursor-pointer"
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
-
-        {layout.fixtureTargets.length > 0 && (
-          <button
-            type="button"
-            onClick={() => {
-              const first = layout.fixtureTargets[0];
-              setWaterType(first.water);
-              const matchOpen = layout.openPorts.find((p) => p.water === first.water);
-              if (matchOpen) setActivePortKey(`${matchOpen.nodeId}:${matchOpen.portIndex}`);
-              setRouteTargetKey(`${first.nodeId}:${first.portIndex}`);
-              setDockOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 text-red-800 rounded-lg shadow-sm px-2.5 py-1 text-[11px] font-semibold hover:bg-red-100 cursor-pointer whitespace-nowrap"
-            title="Appareils ayant encore une entrée EC ou EF à raccorder"
-          >
-            <Link2 className="w-3.5 h-3.5" />
-            {layout.fixtureTargets.length} entrée{layout.fixtureTargets.length > 1 ? 's' : ''} à raccorder
-          </button>
-        )}
-
-        {routeNotice && (
-          <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg shadow-sm px-2.5 py-1 text-[11px] font-medium whitespace-nowrap">
-            {routeNotice}
-          </div>
-        )}
-
-        {breadcrumb.length > 0 && (
-          <div className="hidden md:flex items-center gap-1 bg-white border border-slate-200 rounded-lg shadow-sm px-2.5 py-1 text-[11px] text-slate-500 max-w-[460px] overflow-hidden">
-            <span className="truncate">
-              {breadcrumb.map((b) => b.label).join(' → ')}
-              {activePort ? ` → ${activePort.label}` : ''}
-            </span>
-          </div>
-        )}
       </div>
 
-      {/* Collapsible Unified Bottom Creation Dock */}
-      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-[min(980px,96vw)] flex flex-col items-center">
-        <button
-          type="button"
-          onClick={() => setDockOpen((v) => !v)}
-          className="inline-flex items-center gap-1 px-3 py-1 bg-white border border-b-0 border-slate-200 rounded-t-lg text-[11px] font-medium text-slate-600 hover:text-slate-900 shadow-xs cursor-pointer"
-        >
-          {dockOpen ? (
-            <>
-              <ChevronDown className="w-3.5 h-3.5" />
-              Masquer l’éditeur
-            </>
-          ) : (
-            <>
-              <ChevronUp className="w-3.5 h-3.5" />
-              Construire le chemin de l’eau
-            </>
-          )}
-        </button>
+      {/* Subtle centered floating notice */}
+      {routeNotice && (
+        <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-20 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg shadow-sm px-3 py-1.5 text-xs font-medium whitespace-nowrap">
+          {routeNotice}
+        </div>
+      )}
 
-        {dockOpen && (
-          <div className="w-full bg-white border border-slate-200 rounded-xl shadow-xl p-2.5 sm:p-3 space-y-2">
-            {/* Row 1: Open ports & collector voies selector */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
-              <div className="flex items-center gap-1.5 overflow-x-auto max-w-full pb-0.5">
-                <span className="text-[11px] font-semibold text-slate-500 shrink-0 mr-1">
-                  Sortie active :
-                </span>
-                {layout.openPorts.length === 0 ? (
-                  <span className="text-[11px] text-amber-700 font-medium">
-                    Aucune sortie libre — cliquez un tube ou supprimez un raccord final
-                  </span>
+      {/* Compact camera viewpoint strip on right edge (desktop / tablet) */}
+      <div className="hidden sm:flex flex-col absolute top-14 right-3 z-10 bg-white border border-slate-200 rounded-lg shadow-sm p-0.5 gap-0.5">
+        {(
+          [
+            ['iso', 'Iso'],
+            ['front', 'Face'],
+            ['top', 'Dessus'],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => frameCamera(id)}
+            className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md cursor-pointer transition-colors"
+            title={`Vue ${label.toLowerCase()}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {/* Calm, single-mode collapsible Bottom Dock */}
+      <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-[min(900px,95vw)] flex flex-col items-center">
+        {!dockOpen ? (
+          <button
+            type="button"
+            onClick={() => setDockOpen(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 bg-white border border-slate-200 rounded-lg text-xs font-semibold text-[#0F2F57] hover:bg-slate-50 shadow-md cursor-pointer"
+          >
+            <ChevronUp className="w-4 h-4 text-[#174A86]" />
+            {editingNode && selectedNode ? `Modifier : ${selectedNode.label}` : 'Construire'}
+          </button>
+        ) : (
+          <div className="w-full bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden">
+            {/* Slim Dock Header: single port dropdown + waiting alert + hide toggle */}
+            <div className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 border-b border-slate-200">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                {editingNode && selectedNode ? (
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-[11px] font-medium text-slate-500 shrink-0">
+                      Modification
+                    </span>
+                    <span className="text-xs font-semibold text-slate-900 truncate">
+                      {selectedNode.label}
+                    </span>
+                  </div>
                 ) : (
-                  layout.openPorts.slice(0, 12).map((p) => {
-                    const key = `${p.nodeId}:${p.portIndex}`;
-                    const parentNode = layout.byId.get(p.nodeId)?.node;
-                    const isAct = activePort && `${activePort.nodeId}:${activePort.portIndex}` === key;
-                    const shortParent =
-                      parentNode?.kind === 'collecteur'
-                        ? `Coll. ${parentNode.ways}V`
-                        : parentNode?.kind === 'te'
-                        ? 'Té'
-                        : parentNode?.kind === 'compteur'
-                        ? 'Compteur'
-                        : parentNode?.kind === 'tube'
-                        ? `Tube Ø${parentNode.diameter}`
-                        : parentNode?.label.slice(0, 14) || 'Pièce';
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        onClick={() => {
-                          setActivePortKey(key);
+                  <label className="flex items-center gap-2 min-w-0 flex-1 max-w-md">
+                    <span className="text-[11px] font-medium text-slate-500 shrink-0">
+                      Départ
+                    </span>
+                    {layout.openPorts.length === 0 ? (
+                      <span className="text-xs text-amber-700 font-medium truncate">
+                        Aucune sortie libre
+                      </span>
+                    ) : (
+                      <select
+                        value={activePortIdentity}
+                        onChange={(e) => {
+                          setActivePortKey(e.target.value);
                           setSelectedNodeId(null);
+                          setEditingNode(false);
                         }}
-                        className={`px-2 py-1 text-[11px] font-medium rounded-md border shrink-0 cursor-pointer transition-colors ${
-                          isAct
-                            ? 'bg-amber-50 border-amber-400 text-amber-900'
-                            : 'bg-sky-50 border-sky-200 text-sky-900 hover:bg-sky-100'
-                        }`}
+                        title={
+                          breadcrumb.length > 0
+                            ? `${breadcrumb.map((b) => b.label).join(' → ')}${activePort ? ` → ${activePort.label}` : ''}`
+                            : undefined
+                        }
+                        className="min-w-0 flex-1 px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded-md truncate cursor-pointer"
                       >
-                        {shortParent} · {p.label}
-                      </button>
-                    );
-                  })
+                        {layout.openPorts.map((p) => {
+                          const key = `${p.nodeId}:${p.portIndex}`;
+                          const parentNode = layout.byId.get(p.nodeId)?.node;
+                          const shortParent =
+                            parentNode?.kind === 'collecteur'
+                              ? `Coll. ${parentNode.ways}V`
+                              : parentNode?.kind === 'te'
+                              ? 'Té'
+                              : parentNode?.kind === 'compteur'
+                              ? 'Compteur'
+                              : parentNode?.kind === 'tube'
+                              ? `Tube Ø${parentNode.diameter}`
+                              : parentNode?.label || 'Pièce';
+                          return (
+                            <option key={key} value={key}>
+                              {shortParent} · {p.label} ({p.water === 'c' ? 'EC' : 'EF'})
+                            </option>
+                          );
+                        })}
+                      </select>
+                    )}
+                  </label>
                 )}
               </div>
 
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={handleUndo}
-                  disabled={history.length === 0}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 rounded-md hover:bg-slate-200 disabled:opacity-35 cursor-pointer"
-                  title="Annuler la dernière action"
-                >
-                  <Undo2 className="w-3 h-3" />
-                  Annuler
-                </button>
-                {selectedNode && selectedNode.parentId && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                {!editingNode && layout.fixtureTargets.length > 0 && (
                   <button
                     type="button"
-                    onClick={handleDeleteSelected}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-red-700 bg-red-50 border border-red-200 rounded-md hover:bg-red-100 cursor-pointer"
-                    title="Supprimer la pièce sélectionnée et sa suite"
+                    onClick={() => {
+                      const first = layout.fixtureTargets[0];
+                      setWaterType(first.water);
+                      const matchOpen = layout.openPorts.find((p) => p.water === first.water);
+                      if (matchOpen) setActivePortKey(`${matchOpen.nodeId}:${matchOpen.portIndex}`);
+                      setRouteTargetKey(`${first.nodeId}:${first.portIndex}`);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-red-700 bg-red-50 hover:bg-red-100 rounded-md cursor-pointer whitespace-nowrap transition-colors"
+                    title="Sélectionner la prochaine entrée en attente"
                   >
-                    <Trash2 className="w-3 h-3" />
-                    Suppr.
+                    <Link2 className="w-3 h-3" />
+                    {layout.fixtureTargets.length} à raccorder
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setDockOpen(false)}
+                  className="inline-flex items-center justify-center w-7 h-7 text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 rounded-md cursor-pointer"
+                  title="Masquer le panneau (H)"
+                  aria-label="Masquer le panneau"
+                >
+                  <ChevronDown className="w-4 h-4" />
+                </button>
               </div>
             </div>
 
-            {/* 1-click Auto-Route bar when building toward a nearby dual-water appliance */}
-            {activePort && matchingFixtureTargets.length > 0 && (
-              <div
-                className={`flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs ${
-                  waterType === 'c'
-                    ? 'bg-red-50 border-red-200 text-red-900'
-                    : 'bg-sky-50 border-sky-200 text-sky-900'
-                }`}
-              >
-                <span className="inline-flex items-center gap-1 font-semibold shrink-0">
-                  <Link2 className="w-3.5 h-3.5" />
-                  Raccorder {waterType === 'c' ? 'l’eau chaude (EC)' : 'l’eau froide (EF)'} à :
-                </span>
-                <select
-                  value={
-                    matchingFixtureTargets.some((m) => m.key === routeTargetKey)
-                      ? routeTargetKey
-                      : matchingFixtureTargets[0].key
-                  }
-                  onChange={(e) => setRouteTargetKey(e.target.value)}
-                  className="px-2 py-1 text-[11px] font-medium bg-white border border-slate-300 rounded-md text-slate-800 max-w-[260px]"
-                >
-                  {matchingFixtureTargets.map((m) => (
-                    <option key={m.key} value={m.key}>
-                      {m.label} (~{m.manhattan} m)
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={handleAutoRoute}
-                  className={`ml-auto inline-flex items-center gap-1 px-3 py-1 text-[11px] font-semibold text-white rounded-md cursor-pointer whitespace-nowrap ${
-                    waterType === 'c'
-                      ? 'bg-[#C83228] hover:bg-[#a8261e]'
-                      : 'bg-[#174A86] hover:bg-[#123c6e]'
-                  }`}
-                >
-                  <Link2 className="w-3.5 h-3.5" />
-                  Auto-raccorder (tubes + coudes)
-                </button>
-              </div>
-            )}
-
-            {/* Inline quick-edit strip if an existing piece is selected */}
-            {selectedNode && (
-              <div className="flex flex-wrap items-center gap-2 px-2.5 py-1.5 bg-amber-50 border border-amber-200 rounded-lg text-xs">
-                <span className="font-semibold text-amber-900 shrink-0">
-                  Édition : {selectedNode.label}
-                </span>
+            {/* Dock Body: EITHER focused Edit mode OR clean Add mode */}
+            {editingNode && selectedNode ? (
+              <div className="p-3 flex flex-wrap items-center gap-2.5">
                 {selectedNode.kind === 'tube' && (
                   <>
-                    <label className="inline-flex items-center gap-1 text-[11px] text-amber-900">
-                      Long.
+                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                      Longueur
                       <input
                         type="number"
                         min={0.2}
@@ -1009,19 +1033,19 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                           const v = Math.max(0.15, Math.min(40, Number(e.target.value) || 0.5));
                           handleUpdateSelected({ lengthM: v, label: `Tube ${v} m Ø${selectedNode.diameter}` });
                         }}
-                        className="w-16 px-1.5 py-0.5 text-xs font-mono bg-white border border-amber-300 rounded"
+                        className="w-16 px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md text-right text-slate-900"
                       />
-                      m
+                      <span className="text-slate-400">m</span>
                     </label>
                     <select
                       value={selectedNode.diameter}
                       onChange={(e) =>
                         handleUpdateSelected({ diameter: e.target.value as BuilderDiameter })
                       }
-                      className="px-1.5 py-0.5 text-[11px] font-mono bg-white border border-amber-300 rounded"
+                      className="px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
                     >
                       {BUILDER_DIAMETERS.map((d) => (
-                        <option key={d} value={d}>Ø{d}</option>
+                        <option key={d} value={d}>Ø{d} mm</option>
                       ))}
                     </select>
                     <select
@@ -1029,7 +1053,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                       onChange={(e) =>
                         handleUpdateSelected({ finish: e.target.value as TubeFinish })
                       }
-                      className="px-1.5 py-0.5 text-[11px] bg-white border border-amber-300 rounded"
+                      className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
                     >
                       <option value="nu">Nu</option>
                       <option value="gaine">Gainé</option>
@@ -1037,6 +1061,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                     </select>
                   </>
                 )}
+
                 {selectedNode.kind === 'coude' && (() => {
                   const selPl = layout.byId.get(selectedNode.id);
                   const inVec = selPl?.inVec || {
@@ -1058,8 +1083,8 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                     });
                   };
                   return (
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-amber-900">
-                      <span className="font-medium">Orientation :</span>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-700">
+                      <span className="font-medium text-slate-500">Orientation</span>
                       <input
                         type="range"
                         min={0}
@@ -1067,48 +1092,53 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                         step={5}
                         value={currentDeg}
                         onChange={(e) => applyAngle(Number(e.target.value))}
-                        className="w-24 sm:w-28 accent-amber-600 cursor-pointer"
-                        title="Rotation en degrés autour de l’axe du tuyau d’entrée"
+                        className="w-28 sm:w-36 accent-[#174A86] cursor-pointer"
+                        title="Rotation en degrés autour du tuyau d’entrée"
                       />
-                      <input
-                        type="number"
-                        min={0}
-                        max={359}
-                        step={1}
-                        value={currentDeg}
-                        onChange={(e) => applyAngle(Number(e.target.value) || 0)}
-                        className="w-14 px-1.5 py-0.5 text-[11px] font-mono bg-white border border-amber-300 rounded text-right"
-                      />
-                      <span className="font-mono">°</span>
-                      {[0, 45, 90, 135, 180, 270].map((a) => (
-                        <button
-                          key={a}
-                          type="button"
-                          onClick={() => applyAngle(a)}
-                          className={`px-1.5 py-0.5 text-[10px] font-mono rounded border cursor-pointer ${
-                            currentDeg === a
-                              ? 'bg-amber-600 border-amber-700 text-white'
-                              : 'bg-white border-amber-300 text-amber-900 hover:bg-amber-100'
-                          }`}
-                        >
-                          {a}°
-                        </button>
-                      ))}
+                      <div className="inline-flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={0}
+                          max={359}
+                          step={1}
+                          value={currentDeg}
+                          onChange={(e) => applyAngle(Number(e.target.value) || 0)}
+                          className="w-14 px-1.5 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md text-right"
+                        />
+                        <span className="font-mono text-slate-500">°</span>
+                      </div>
+                      <div className="inline-flex items-center gap-1">
+                        {[0, 90, 180, 270].map((a) => (
+                          <button
+                            key={a}
+                            type="button"
+                            onClick={() => applyAngle(a)}
+                            className={`px-2 py-1 text-[11px] font-mono rounded-md cursor-pointer transition-colors ${
+                              currentDeg === a
+                                ? 'bg-[#174A86] text-white'
+                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                            }`}
+                          >
+                            {a}°
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   );
                 })()}
+
                 {selectedNode.kind === 'te' && (() => {
                   const selPl = layout.byId.get(selectedNode.id);
                   const opts = selPl ? getRelativeDirOptions(selPl.inDir) : [];
                   return (
-                    <label className="inline-flex items-center gap-1 text-[11px] text-amber-900">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
                       Piquage
                       <select
                         value={selectedNode.branchDir || selPl?.ports[1]?.dir || opts[0]?.key}
                         onChange={(e) =>
                           handleUpdateSelected({ branchDir: e.target.value as DirKey })
                         }
-                        className="px-1.5 py-0.5 text-[11px] bg-white border border-amber-300 rounded"
+                        className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
                       >
                         {opts.map((o) => (
                           <option key={o.key} value={o.key}>
@@ -1119,6 +1149,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                     </label>
                   );
                 })()}
+
                 {selectedNode.kind === 'collecteur' && (() => {
                   const selPl = layout.byId.get(selectedNode.id);
                   const opts = selPl ? getRelativeDirOptions(selPl.inDir) : [];
@@ -1127,7 +1158,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                     : selectedNode.outletDir || '+z';
                   return (
                     <>
-                      <label className="inline-flex items-center gap-1 text-[11px] text-amber-900">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
                         Voies
                         <select
                           value={selectedNode.ways || 5}
@@ -1135,21 +1166,21 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                             const ways = Number(e.target.value);
                             handleUpdateSelected({ ways, label: `Collecteur ${ways} voies` });
                           }}
-                          className="px-1.5 py-0.5 text-[11px] bg-white border border-amber-300 rounded"
+                          className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
                         >
                           {[2, 3, 4, 5, 6, 7, 8].map((w) => (
                             <option key={w} value={w}>{w} voies</option>
                           ))}
                         </select>
                       </label>
-                      <label className="inline-flex items-center gap-1 text-[11px] text-amber-900">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
                         Départs
                         <select
                           value={curOut}
                           onChange={(e) =>
                             handleUpdateSelected({ outletDir: e.target.value as DirKey })
                           }
-                          className="px-1.5 py-0.5 text-[11px] bg-white border border-amber-300 rounded"
+                          className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
                         >
                           {opts.map((o) => (
                             <option key={o.key} value={o.key}>
@@ -1158,7 +1189,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                           ))}
                         </select>
                       </label>
-                      <label className="inline-flex items-center gap-1 text-[11px] text-amber-900">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
                         Entrée
                         <select
                           value={selectedNode.collectorInletGender || 'femelle'}
@@ -1167,7 +1198,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                               collectorInletGender: e.target.value as 'male' | 'femelle',
                             })
                           }
-                          className="px-1.5 py-0.5 text-[11px] bg-white border border-amber-300 rounded"
+                          className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
                         >
                           <option value="femelle">Femelle → sortie Mâle</option>
                           <option value="male">Mâle → sortie Femelle</option>
@@ -1176,135 +1207,201 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                     </>
                   );
                 })()}
-                <button
-                  type="button"
-                  onClick={() => setSelectedNodeId(null)}
-                  className="ml-auto text-[11px] text-amber-800 hover:underline cursor-pointer"
-                >
-                  Fermer
-                </button>
-              </div>
-            )}
 
-            {/* Row 2: Piece builder bar */}
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200 overflow-x-auto max-w-full">
-                {(
-                  [
-                    ['tube', 'Tube'],
-                    ['coude', 'Coude 90°'],
-                    ['te', 'Té'],
-                    ['vanne', 'Vanne'],
-                    ['collecteur', 'Collecteur'],
-                    ['raccord', 'Appareil'],
-                  ] as [AddKind, string][]
-                ).map(([k, lbl]) => (
+                {(selectedNode.kind === 'vanne' || selectedNode.kind === 'raccord' || selectedNode.kind === 'compteur') && (
+                  <span className="text-xs text-slate-500">
+                    {selectedNode.kind === 'raccord' && selectedNode.terminalType === 'chauffe_eau'
+                      ? 'Entrée EF et sortie EC situées sous le ballon.'
+                      : selectedNode.kind === 'raccord' && isDualWaterFixture(selectedNode.terminalType)
+                      ? 'Alimentation 1C + 1F sur le même plan.'
+                      : `Ø${selectedNode.diameter} mm · ${selectedNode.water === 'c' ? 'Eau chaude' : 'Eau froide'}`}
+                  </span>
+                )}
+
+                <div className="ml-auto flex items-center gap-1.5">
+                  {selectedNode.parentId && (
+                    <button
+                      type="button"
+                      onClick={handleDeleteSelected}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md cursor-pointer transition-colors"
+                      title="Supprimer cette pièce et sa suite"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Supprimer
+                    </button>
+                  )}
                   <button
-                    key={k}
                     type="button"
-                    onClick={() => setAddKind(k)}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer transition-colors ${
-                      addKind === k
-                        ? 'bg-white text-[#174A86] shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                    onClick={() => setEditingNode(false)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-[#174A86] hover:bg-[#123c6e] rounded-md cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Ajouter la suite
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="p-3 space-y-2.5">
+                {/* Contextual 1-line auto-route suggestion when matching waiting appliance exists */}
+                {activePort && matchingFixtureTargets.length > 0 && (
+                  <div
+                    className={`flex flex-wrap items-center gap-2 px-3 py-2 rounded-lg text-xs ${
+                      waterType === 'c'
+                        ? 'bg-red-50 text-red-900'
+                        : 'bg-sky-50 text-sky-900'
                     }`}
                   >
-                    {lbl}
-                  </button>
-                ))}
-              </div>
+                    <span className="font-medium shrink-0">
+                      Raccorder {waterType === 'c' ? 'le chaud' : 'le froid'} à
+                    </span>
+                    <select
+                      value={
+                        matchingFixtureTargets.some((m) => m.key === routeTargetKey)
+                          ? routeTargetKey
+                          : matchingFixtureTargets[0].key
+                      }
+                      onChange={(e) => setRouteTargetKey(e.target.value)}
+                      className="px-2 py-1 text-xs font-medium bg-white border border-slate-300 rounded-md text-slate-900 max-w-[240px]"
+                    >
+                      {matchingFixtureTargets.map((m) => (
+                        <option key={m.key} value={m.key}>
+                          {m.label} (~{m.manhattan} m)
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleAutoRoute}
+                      className={`ml-auto inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-white rounded-md cursor-pointer whitespace-nowrap transition-colors ${
+                        waterType === 'c'
+                          ? 'bg-[#C83228] hover:bg-[#a8261e]'
+                          : 'bg-[#174A86] hover:bg-[#123c6e]'
+                      }`}
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      Raccorder auto
+                    </button>
+                  </div>
+                )}
 
-              {/* Water EF/EC toggle */}
-              <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-md border border-slate-200">
-                <button
-                  type="button"
-                  onClick={() => setWaterType('f')}
-                  className={`px-2 py-1 text-[11px] font-semibold rounded cursor-pointer ${
-                    waterType === 'f' ? 'bg-[#174A86] text-white' : 'text-slate-600'
-                  }`}
-                >
-                  EF
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setWaterType('c')}
-                  className={`px-2 py-1 text-[11px] font-semibold rounded cursor-pointer ${
-                    waterType === 'c' ? 'bg-[#C83228] text-white' : 'text-slate-600'
-                  }`}
-                >
-                  EC
-                </button>
-              </div>
-
-              {/* Contextual inputs per piece */}
-              {addKind === 'tube' && (
-                <>
-                  <div className="inline-flex items-center gap-1">
-                    <input
-                      type="number"
-                      min={0.2}
-                      max={40}
-                      step={0.5}
-                      value={tubeLen}
-                      onChange={(e) => setTubeLen(Math.max(0.2, Number(e.target.value) || 0.5))}
-                      className="w-16 px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md text-right"
-                    />
-                    <span className="text-xs text-slate-500">m</span>
-                    {[1, 2, 5].map((inc) => (
+                {/* Piece selector tabs + EF/EC toggle */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg overflow-x-auto max-w-full">
+                    {(
+                      [
+                        ['tube', 'Tube'],
+                        ['coude', 'Coude'],
+                        ['te', 'Té'],
+                        ['vanne', 'Vanne'],
+                        ['collecteur', 'Collecteur'],
+                        ['raccord', 'Appareil'],
+                      ] as [AddKind, string][]
+                    ).map(([k, lbl]) => (
                       <button
-                        key={inc}
+                        key={k}
                         type="button"
-                        onClick={() => setTubeLen(inc)}
-                        className="px-1.5 py-1 text-[11px] font-mono bg-slate-100 hover:bg-slate-200 text-slate-700 rounded cursor-pointer"
+                        onClick={() => setAddKind(k)}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer transition-colors ${
+                          addKind === k
+                            ? 'bg-white text-[#174A86] shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
                       >
-                        {inc}m
+                        {lbl}
                       </button>
                     ))}
                   </div>
-                  <select
-                    value={tubeDia}
-                    onChange={(e) => setTubeDia(e.target.value as BuilderDiameter)}
-                    className="px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                    title="Ø25 multicouche ≈ standard Ø26"
-                  >
-                    {BUILDER_DIAMETERS.map((d) => (
-                      <option key={d} value={d}>
-                        Ø{d} mm
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={tubeFinish}
-                    onChange={(e) => setTubeFinish(e.target.value as TubeFinish)}
-                    className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
-                  >
-                    <option value="gaine">Gainé</option>
-                    <option value="nu">Nu</option>
-                    <option value="isole">Isolé</option>
-                  </select>
-                  <select
-                    value={nextDir}
-                    onChange={(e) => setNextDir(e.target.value as DirKey)}
-                    className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
-                  >
-                    {DIR_KEYS.filter((d) => !activePort || d !== oppositeDir(activePort.dir)).map(
-                      (d) => (
-                        <option key={d} value={d}>
-                          {DIR_SHORT[d]}
-                        </option>
-                      )
-                    )}
-                  </select>
-                </>
-              )}
 
-              {(addKind === 'coude' || addKind === 'te') && (
-                <>
-                  {addKind === 'coude' ? (
-                    <div className="inline-flex flex-wrap items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-md px-2 py-1">
-                      <span className="text-[11px] font-medium text-slate-600">
-                        {formatElbowAngleShort(elbowAngleDeg, activePort?.dirVec)}
-                      </span>
+                  <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-md shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setWaterType('f')}
+                      className={`px-2 py-1 text-[11px] font-semibold rounded cursor-pointer transition-colors ${
+                        waterType === 'f' ? 'bg-[#174A86] text-white' : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                      title="Eau froide"
+                    >
+                      EF
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWaterType('c')}
+                      className={`px-2 py-1 text-[11px] font-semibold rounded cursor-pointer transition-colors ${
+                        waterType === 'c' ? 'bg-[#C83228] text-white' : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                      title="Eau chaude"
+                    >
+                      EC
+                    </button>
+                  </div>
+                </div>
+
+                {/* Essential parameters row + primary Add button */}
+                <div className="flex flex-wrap items-center gap-2">
+                  {addKind === 'tube' && (
+                    <>
+                      <div className="inline-flex items-center gap-1">
+                        <input
+                          type="number"
+                          min={0.2}
+                          max={40}
+                          step={0.5}
+                          value={tubeLen}
+                          onChange={(e) => setTubeLen(Math.max(0.2, Number(e.target.value) || 0.5))}
+                          className="w-16 px-2 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md text-right"
+                        />
+                        <span className="text-xs text-slate-400 mr-1">m</span>
+                        {[1, 2, 5].map((inc) => (
+                          <button
+                            key={inc}
+                            type="button"
+                            onClick={() => setTubeLen(inc)}
+                            className={`px-2 py-1 text-[11px] font-mono rounded-md cursor-pointer transition-colors ${
+                              tubeLen === inc
+                                ? 'bg-slate-200 text-slate-900 font-semibold'
+                                : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+                            }`}
+                          >
+                            {inc}m
+                          </button>
+                        ))}
+                      </div>
+                      <select
+                        value={tubeDia}
+                        onChange={(e) => setTubeDia(e.target.value as BuilderDiameter)}
+                        className="px-2 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                      >
+                        {BUILDER_DIAMETERS.map((d) => (
+                          <option key={d} value={d}>Ø{d}</option>
+                        ))}
+                      </select>
+                      <select
+                        value={tubeFinish}
+                        onChange={(e) => setTubeFinish(e.target.value as TubeFinish)}
+                        className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      >
+                        <option value="gaine">Gainé</option>
+                        <option value="nu">Nu</option>
+                        <option value="isole">Isolé</option>
+                      </select>
+                      <select
+                        value={nextDir}
+                        onChange={(e) => setNextDir(e.target.value as DirKey)}
+                        className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      >
+                        {DIR_KEYS.filter((d) => !activePort || d !== oppositeDir(activePort.dir)).map(
+                          (d) => (
+                            <option key={d} value={d}>
+                              {DIR_SHORT[d]}
+                            </option>
+                          )
+                        )}
+                      </select>
+                    </>
+                  )}
+
+                  {addKind === 'coude' && (
+                    <>
                       <input
                         type="range"
                         min={0}
@@ -1312,194 +1409,216 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                         step={5}
                         value={normalizeAngleDeg(elbowAngleDeg)}
                         onChange={(e) => setElbowAngleDeg(Number(e.target.value))}
-                        className="w-20 sm:w-24 accent-[#174A86] cursor-pointer"
-                        title="Orientation en ° autour du tuyau d’entrée (0°=Haut, 90°=Droite, 180°=Bas, 270°=Gauche)"
+                        className="w-24 sm:w-32 accent-[#174A86] cursor-pointer"
+                        title="Orientation en ° autour du tuyau d’entrée"
                       />
-                      <input
-                        type="number"
-                        min={0}
-                        max={359}
-                        step={1}
-                        value={normalizeAngleDeg(elbowAngleDeg)}
-                        onChange={(e) => setElbowAngleDeg(normalizeAngleDeg(Number(e.target.value) || 0))}
-                        className="w-12 px-1 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-right"
-                      />
-                      <span className="text-[11px] text-slate-500">°</span>
-                      {[0, 45, 90, 180, 270].map((a) => (
-                        <button
-                          key={a}
-                          type="button"
-                          onClick={() => setElbowAngleDeg(a)}
-                          className={`px-1 py-0.5 text-[10px] font-mono rounded border cursor-pointer ${
-                            normalizeAngleDeg(elbowAngleDeg) === a
-                              ? 'bg-[#174A86] border-[#174A86] text-white'
-                              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                          }`}
-                        >
-                          {a}°
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
+                      <div className="inline-flex items-center gap-0.5">
+                        <input
+                          type="number"
+                          min={0}
+                          max={359}
+                          step={1}
+                          value={normalizeAngleDeg(elbowAngleDeg)}
+                          onChange={(e) => setElbowAngleDeg(normalizeAngleDeg(Number(e.target.value) || 0))}
+                          className="w-12 px-1.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md text-right"
+                        />
+                        <span className="text-xs text-slate-400">°</span>
+                      </div>
+                      <div className="inline-flex items-center gap-1">
+                        {[0, 90, 180, 270].map((a) => (
+                          <button
+                            key={a}
+                            type="button"
+                            onClick={() => setElbowAngleDeg(a)}
+                            className={`px-2 py-1 text-[11px] font-mono rounded-md cursor-pointer transition-colors ${
+                              normalizeAngleDeg(elbowAngleDeg) === a
+                                ? 'bg-[#174A86] text-white'
+                                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                            }`}
+                          >
+                            {a}°
+                          </button>
+                        ))}
+                      </div>
+                      <select
+                        value={tubeDia}
+                        onChange={(e) => setTubeDia(e.target.value as BuilderDiameter)}
+                        className="px-2 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                      >
+                        {BUILDER_DIAMETERS.map((d) => (
+                          <option key={d} value={d}>Ø{d}</option>
+                        ))}
+                      </select>
+                      <select
+                        value={reducedDia}
+                        onChange={(e) => setReducedDia(e.target.value as BuilderDiameter | '')}
+                        className="px-2 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                      >
+                        <option value="">Égal</option>
+                        {BUILDER_DIAMETERS.filter((d) => d !== tubeDia).map((d) => (
+                          <option key={d} value={d}>→ Ø{d}</option>
+                        ))}
+                      </select>
+                    </>
+                  )}
+
+                  {addKind === 'te' && (
+                    <>
+                      <select
+                        value={
+                          relativeDirOptions.some((o) => o.key === nextDir)
+                            ? nextDir
+                            : relativeDirOptions[0]?.key || '+y'
+                        }
+                        onChange={(e) => setNextDir(e.target.value as DirKey)}
+                        className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      >
+                        {relativeDirOptions.map((o) => (
+                          <option key={o.key} value={o.key}>
+                            Piquage : {o.label}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={tubeDia}
+                        onChange={(e) => setTubeDia(e.target.value as BuilderDiameter)}
+                        className="px-2 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                      >
+                        {BUILDER_DIAMETERS.map((d) => (
+                          <option key={d} value={d}>Ø{d}</option>
+                        ))}
+                      </select>
+                      <select
+                        value={reducedDia}
+                        onChange={(e) => setReducedDia(e.target.value as BuilderDiameter | '')}
+                        className="px-2 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                      >
+                        <option value="">Égal</option>
+                        {BUILDER_DIAMETERS.filter((d) => d !== tubeDia).map((d) => (
+                          <option key={d} value={d}>{tubeDia}×{d}×{tubeDia}</option>
+                        ))}
+                      </select>
+                    </>
+                  )}
+
+                  {addKind === 'vanne' && (
                     <select
-                      value={
-                        relativeDirOptions.some((o) => o.key === nextDir)
-                          ? nextDir
-                          : relativeDirOptions[0]?.key || '+y'
-                      }
-                      onChange={(e) => setNextDir(e.target.value as DirKey)}
-                      className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
-                      title="Orientation par rapport à l’axe du tuyau d’où l’on vient"
+                      value={tubeDia}
+                      onChange={(e) => setTubeDia(e.target.value as BuilderDiameter)}
+                      className="px-2 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
                     >
-                      {relativeDirOptions.map((o) => (
-                        <option key={o.key} value={o.key}>
-                          Piquage : {o.label}
-                        </option>
+                      {BUILDER_DIAMETERS.map((d) => (
+                        <option key={d} value={d}>Ø{d} mm</option>
                       ))}
                     </select>
                   )}
-                  <select
-                    value={tubeDia}
-                    onChange={(e) => setTubeDia(e.target.value as BuilderDiameter)}
-                    className="px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                  >
-                    {BUILDER_DIAMETERS.map((d) => (
-                      <option key={d} value={d}>Ø{d}</option>
-                    ))}
-                  </select>
-                  <select
-                    value={reducedDia}
-                    onChange={(e) => setReducedDia(e.target.value as BuilderDiameter | '')}
-                    className="px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                  >
-                    <option value="">Égal</option>
-                    {BUILDER_DIAMETERS.filter((d) => d !== tubeDia).map((d) => (
-                      <option key={d} value={d}>
-                        {addKind === 'te' ? `→ ${tubeDia}×${d}×${tubeDia}` : `→ Ø${d}`}
-                      </option>
-                    ))}
-                  </select>
-                </>
-              )}
 
-              {addKind === 'vanne' && (
-                <select
-                  value={tubeDia}
-                  onChange={(e) => setTubeDia(e.target.value as BuilderDiameter)}
-                  className="px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                >
-                  {BUILDER_DIAMETERS.map((d) => (
-                    <option key={d} value={d}>Ø{d}</option>
-                  ))}
-                </select>
-              )}
-
-              {addKind === 'collecteur' && (
-                <>
-                  <select
-                    value={colWays}
-                    onChange={(e) => setColWays(Number(e.target.value))}
-                    className="px-2 py-1 text-xs font-medium bg-white border border-slate-300 rounded-md"
-                  >
-                    {[2, 3, 4, 5, 6, 7, 8].map((w) => (
-                      <option key={w} value={w}>{w} voies</option>
-                    ))}
-                  </select>
-                  <select
-                    value={
-                      relativeDirOptions.some((o) => o.key === colOutletDir)
-                        ? colOutletDir
-                        : relativeDirOptions[0]?.key || '+z'
-                    }
-                    onChange={(e) => setColOutletDir(e.target.value as DirKey)}
-                    className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
-                    title="Position des départs par rapport au tube d’entrée en bout"
-                  >
-                    {relativeDirOptions.map((o) => (
-                      <option key={o.key} value={o.key}>
-                        Départs : {o.short}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={colInletGender}
-                    onChange={(e) => setColInletGender(e.target.value as 'male' | 'femelle')}
-                    className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
-                    title="Choix de l’entrée du collecteur M/F (le bout opposé reste libre pour chaîner ou boucher)"
-                  >
-                    <option value="femelle">Entrée F (bout opposé M)</option>
-                    <option value="male">Entrée M (bout opposé F)</option>
-                  </select>
-                  <select
-                    value={tubeDia}
-                    onChange={(e) => setTubeDia(e.target.value as BuilderDiameter)}
-                    className="px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md"
-                  >
-                    {BUILDER_DIAMETERS.map((d) => (
-                      <option key={d} value={d}>Entrée Ø{d}</option>
-                    ))}
-                  </select>
-                  <label className="inline-flex items-center gap-1 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={colIntegrated}
-                      onChange={(e) => setColIntegrated(e.target.checked)}
-                      className="rounded border-slate-300"
-                    />
-                    Vannes intégrées
-                  </label>
-                </>
-              )}
-
-              {addKind === 'raccord' && (
-                <>
-                  <select
-                    value={termType}
-                    onChange={(e) => {
-                      const next = e.target.value as TerminalFixtureType;
-                      setTermType(next);
-                      setTubeDia(TERMINAL_DEFAULT_DIAMETER[next]);
-                    }}
-                    className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md max-w-[200px]"
-                  >
-                    {(Object.keys(TERMINAL_FIXTURE_LABELS) as TerminalFixtureType[]).map((k) => (
-                      <option key={k} value={k}>
-                        {TERMINAL_FIXTURE_LABELS[k]}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={termLabel}
-                    onChange={(e) => setTermLabel(e.target.value)}
-                    placeholder="Nom (ex: Douche étage)"
-                    className="w-32 px-2 py-1 text-xs bg-white border border-slate-300 rounded-md"
-                  />
-                  {termType === 'chauffe_eau' && (
-                    <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 whitespace-nowrap">
-                      EF + EC sous le ballon
-                    </span>
+                  {addKind === 'collecteur' && (
+                    <>
+                      <select
+                        value={colWays}
+                        onChange={(e) => setColWays(Number(e.target.value))}
+                        className="px-2 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-md"
+                      >
+                        {[2, 3, 4, 5, 6, 7, 8].map((w) => (
+                          <option key={w} value={w}>{w} voies</option>
+                        ))}
+                      </select>
+                      <select
+                        value={
+                          relativeDirOptions.some((o) => o.key === colOutletDir)
+                            ? colOutletDir
+                            : relativeDirOptions[0]?.key || '+z'
+                        }
+                        onChange={(e) => setColOutletDir(e.target.value as DirKey)}
+                        className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      >
+                        {relativeDirOptions.map((o) => (
+                          <option key={o.key} value={o.key}>
+                            Départs : {o.short}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={colInletGender}
+                        onChange={(e) => setColInletGender(e.target.value as 'male' | 'femelle')}
+                        className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      >
+                        <option value="femelle">Entrée F (opposé M)</option>
+                        <option value="male">Entrée M (opposé F)</option>
+                      </select>
+                      <select
+                        value={tubeDia}
+                        onChange={(e) => setTubeDia(e.target.value as BuilderDiameter)}
+                        className="px-2 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md"
+                      >
+                        {BUILDER_DIAMETERS.map((d) => (
+                          <option key={d} value={d}>Ø{d}</option>
+                        ))}
+                      </select>
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={colIntegrated}
+                          onChange={(e) => setColIntegrated(e.target.checked)}
+                          className="rounded border-slate-300"
+                        />
+                        Vannes
+                      </label>
+                    </>
                   )}
-                  {isDualWaterFixture(termType) && (
-                    <span className="text-[11px] font-medium text-slate-700 bg-slate-100 border border-slate-200 rounded px-1.5 py-0.5 whitespace-nowrap">
-                      {termType === 'lavabo' || termType === 'evier'
-                        ? '1C + 1F · Vannes Schell (même plan)'
-                        : '1C + 1F (même plan)'}
-                    </span>
-                  )}
-                </>
-              )}
 
-              <button
-                type="button"
-                onClick={handleAddPiece}
-                disabled={!activePort}
-                className="ml-auto inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-[#174A86] rounded-md hover:bg-[#123c6e] disabled:opacity-40 cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Ajouter
-              </button>
-            </div>
+                  {addKind === 'raccord' && (
+                    <>
+                      <select
+                        value={termType}
+                        onChange={(e) => {
+                          const next = e.target.value as TerminalFixtureType;
+                          setTermType(next);
+                          setTubeDia(TERMINAL_DEFAULT_DIAMETER[next]);
+                        }}
+                        className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md max-w-[210px]"
+                      >
+                        {(Object.keys(TERMINAL_FIXTURE_LABELS) as TerminalFixtureType[]).map((k) => (
+                          <option key={k} value={k}>
+                            {TERMINAL_FIXTURE_LABELS[k]}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={termLabel}
+                        onChange={(e) => setTermLabel(e.target.value)}
+                        placeholder="Nom optionnel"
+                        className="w-32 px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                      />
+                      {termType === 'chauffe_eau' && (
+                        <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                          EF + EC sous le ballon
+                        </span>
+                      )}
+                      {isDualWaterFixture(termType) && (
+                        <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                          {termType === 'lavabo' || termType === 'evier'
+                            ? '1C + 1F · Vannes Schell'
+                            : '1C + 1F'}
+                        </span>
+                      )}
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleAddPiece}
+                    disabled={!activePort}
+                    className="ml-auto inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-[#174A86] rounded-md hover:bg-[#123c6e] disabled:opacity-40 cursor-pointer whitespace-nowrap transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Ajouter
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

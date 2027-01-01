@@ -991,16 +991,168 @@ export function computeBuilderLayout(network: BuilderNetwork): {
 }
 
 /**
+ * Extracts the companion branch polyline (collector/chauffe-eau → fixture) for a waiting dual-water fixture
+ * and offsets it cleanly side-by-side at the fixture's entraxe so hot & cold pipes run parallel without crossing.
+ */
+function buildOffsetCompanionPolyline(
+  targetPort: PortPlacement,
+  network?: BuilderNetwork,
+  layout?: ReturnType<typeof computeBuilderLayout>
+): Vec3Tuple[] | null {
+  if (!network || !layout) return null;
+  const fixturePl = layout.byId.get(targetPort.nodeId);
+  if (!fixturePl || !fixturePl.node.parentId) return null;
+
+  // Walk backward from the fixture along its companion branch up to the nearest collector, chauffe-eau, or root
+  const nodeById = new Map<string, BuilderNode>();
+  network.nodes.forEach((n) => nodeById.set(n.id, n));
+
+  const chain: ComputedPlacement[] = [];
+  let curId: string | null = fixturePl.node.parentId;
+  let guard = 0;
+  while (curId && guard < 120) {
+    const node = nodeById.get(curId);
+    const pl = layout.byId.get(curId);
+    if (!node || !pl) break;
+    if (
+      node.kind === 'collecteur' ||
+      node.kind === 'compteur' ||
+      (node.kind === 'raccord' && node.terminalType === 'chauffe_eau')
+    ) {
+      break;
+    }
+    chain.unshift(pl);
+    curId = node.parentId;
+    guard++;
+  }
+
+  if (chain.length === 0) return null;
+
+  // Build exact orthogonal corner polyline [branchStart, ...elbowPivots, fixtureStart]
+  const rawPts: Vec3Tuple[] = [{ ...chain[0].start }];
+  for (const pl of chain) {
+    if (pl.node.kind === 'coude') {
+      const pivot = addVecDir(pl.start, pl.inVec || DIR_VEC[pl.inDir], FITTING_LENGTH.coudeArm);
+      rawPts.push(pivot);
+    }
+  }
+  rawPts.push({ ...fixturePl.start });
+
+  // Deduplicate near-identical consecutive points
+  const pts: Vec3Tuple[] = [];
+  for (const p of rawPts) {
+    const prev = pts[pts.length - 1];
+    if (!prev || Math.hypot(p.x - prev.x, p.y - prev.y, p.z - prev.z) > 0.04) {
+      pts.push(p);
+    }
+  }
+  if (pts.length < 2) return null;
+
+  const unitAxisDir = (a: Vec3Tuple, b: Vec3Tuple): DirKey => {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dz = b.z - a.z;
+    if (Math.abs(dx) >= Math.abs(dy) && Math.abs(dx) >= Math.abs(dz)) return dx >= 0 ? '+x' : '-x';
+    if (Math.abs(dy) >= Math.abs(dx) && Math.abs(dy) >= Math.abs(dz)) return dy >= 0 ? '+y' : '-y';
+    return dz >= 0 ? '+z' : '-z';
+  };
+
+  // Horizontal right-hand unit vector (cross(d, +Y)) for clean non-crossing L-turn offsets
+  const horizRight = (d: DirKey): Vec3Tuple | null => {
+    if (d === '+y' || d === '-y') return null;
+    const v = DIR_VEC[d];
+    return { x: -v.z, y: 0, z: v.x };
+  };
+
+  // Exact entraxe vector on the fixture's last incoming segment (guarantees landing on targetPort.pos)
+  const finalEntraxe: Vec3Tuple = {
+    x: targetPort.pos.x - fixturePl.start.x,
+    y: targetPort.pos.y - fixturePl.start.y,
+    z: targetPort.pos.z - fixturePl.start.z,
+  };
+  const offDist = Math.max(0.08, Math.hypot(finalEntraxe.x, finalEntraxe.y, finalEntraxe.z));
+
+  const segDirs: DirKey[] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    segDirs.push(unitAxisDir(pts[i], pts[i + 1]));
+  }
+
+  // Propagate parallel offset backward from the fixture so every turn stays side-by-side without crossing
+  const segOffsets: Vec3Tuple[] = new Array(segDirs.length);
+  segOffsets[segDirs.length - 1] = { ...finalEntraxe };
+
+  for (let i = segDirs.length - 2; i >= 0; i--) {
+    const dCur = segDirs[i];
+    const dNext = segDirs[i + 1];
+    const offNext = segOffsets[i + 1];
+    const vCur = DIR_VEC[dCur];
+    const parallelToNextOff = Math.abs(dotVec(vCur, offNext)) > offDist * 0.5;
+
+    if (!parallelToNextOff) {
+      // Next offset is already perpendicular to current segment (e.g. vertical shift across horizontal turn)
+      segOffsets[i] = { ...offNext };
+    } else {
+      const rCur = horizRight(dCur);
+      const rNext = horizRight(dNext);
+      if (rCur && rNext) {
+        const sideSign = dotVec(offNext, rNext) >= 0 ? 1 : -1;
+        segOffsets[i] = {
+          x: rCur.x * offDist * sideSign,
+          y: 0,
+          z: rCur.z * offDist * sideSign,
+        };
+      } else {
+        const fallback = perpendicularDirs(dCur)[0];
+        const fv = DIR_VEC[fallback];
+        segOffsets[i] = { x: fv.x * offDist, y: fv.y * offDist, z: fv.z * offDist };
+      }
+    }
+  }
+
+  // Build mitered offset polyline Q0..Qn (Qn === targetPort.pos)
+  const outPts: Vec3Tuple[] = [];
+  outPts.push({
+    x: pts[0].x + segOffsets[0].x,
+    y: pts[0].y + segOffsets[0].y,
+    z: pts[0].z + segOffsets[0].z,
+  });
+
+  for (let i = 1; i < pts.length - 1; i++) {
+    const prevOff = segOffsets[i - 1];
+    const nextOff = segOffsets[i];
+    const dPrev = DIR_VEC[segDirs[i - 1]];
+    const dNext = DIR_VEC[segDirs[i]];
+    // For orthogonal corners, keep perpendicular offset component from each incident segment
+    const corner: Vec3Tuple = { ...pts[i] };
+    (['x', 'y', 'z'] as const).forEach((ax) => {
+      if (Math.abs(dPrev[ax]) < 0.5 && Math.abs(prevOff[ax]) > 1e-4) {
+        corner[ax] += prevOff[ax];
+      } else if (Math.abs(dNext[ax]) < 0.5 && Math.abs(nextOff[ax]) > 1e-4) {
+        corner[ax] += nextOff[ax];
+      }
+    });
+    outPts.push(corner);
+  }
+
+  outPts.push({ ...targetPort.pos });
+  return outPts;
+}
+
+/**
  * Generates an orthogonal 3D sequence of real tube + 90° elbow nodes routing from `sourcePort`
  * directly to a dual-water fixture's waiting inlet `targetPort`.
+ * By default, follows the fixture's companion cold/hot pipe path in parallel as far as possible
+ * before peeling off toward the water heater / collector.
  */
 export function buildAutoRouteNodes(
   sourcePort: PortPlacement,
   targetPort: PortPlacement,
   diameter: BuilderDiameter,
   finish: TubeFinish,
-  targetLabel: string
-): { nodes: BuilderNode[]; totalMeters: number; elbowCount: number } {
+  targetLabel: string,
+  network?: BuilderNetwork,
+  layout?: ReturnType<typeof computeBuilderLayout>
+): { nodes: BuilderNode[]; totalMeters: number; elbowCount: number; followedCompanion: boolean } {
   const arm = FITTING_LENGTH.coudeArm;
   const water = targetPort.water;
   const target = targetPort.pos;
@@ -1028,7 +1180,7 @@ export function buildAutoRouteNodes(
   const rawSegs: RawSeg[] = [];
   const cur: Vec3Tuple = { ...start };
   const pushSeg = (dir: DirKey, len: number) => {
-    if (len < 0.08) return;
+    if (len < 0.06) return;
     const prev = rawSegs[rawSegs.length - 1];
     if (prev && prev.dir === dir) {
       prev.len += len;
@@ -1041,23 +1193,121 @@ export function buildAutoRouteNodes(
     cur.z += v.z * len;
   };
 
-  // Step 1: leave the source port cleanly along its axis
-  const startAxis = axisOf(sourcePort.dir);
-  const initialDelta = target[startAxis] - cur[startAxis];
-  if (initialDelta * signOf(sourcePort.dir) > 0.35) {
-    pushSeg(sourcePort.dir, Math.abs(initialDelta));
-  } else {
-    // Short clearance exit stub so the first elbow clears the collector / fitting body
-    pushSeg(sourcePort.dir, 0.38);
+  const routeToPoint = (goal: Vec3Tuple, useExitStub: boolean) => {
+    if (useExitStub) {
+      const startAxis = axisOf(sourcePort.dir);
+      const initialDelta = goal[startAxis] - cur[startAxis];
+      if (initialDelta * signOf(sourcePort.dir) > 0.35) {
+        pushSeg(sourcePort.dir, Math.abs(initialDelta));
+      } else {
+        // Short clearance exit stub so the first elbow clears the collector / fitting body
+        pushSeg(sourcePort.dir, 0.36);
+      }
+    }
+    // Horizontal axes first, then vertical Y
+    const order: Array<'x' | 'z' | 'y'> = ['x', 'z', 'y'];
+    for (const ax of order) {
+      const d = goal[ax] - cur[ax];
+      if (Math.abs(d) > 0.06) {
+        pushSeg(axisKey(ax, d), Math.abs(d));
+      }
+    }
+  };
+
+  // Try following the companion (cold ↔ hot) branch in parallel as far as possible
+  let followedCompanion = false;
+  const companionPts = buildOffsetCompanionPolyline(targetPort, network, layout);
+  if (companionPts && companionPts.length >= 2) {
+    // Pick the nearest point on the companion polyline to `sourcePort.pos`
+    // (slight tie-break favoring earlier segments closer to the collector = longer parallel run)
+    let bestSegIdx = -1;
+    let bestPoint: Vec3Tuple = companionPts[0];
+    let bestScore = Infinity;
+
+    for (let k = 0; k < companionPts.length - 1; k++) {
+      const a = companionPts[k];
+      const b = companionPts[k + 1];
+      const abx = b.x - a.x;
+      const aby = b.y - a.y;
+      const abz = b.z - a.z;
+      const abLenSq = abx * abx + aby * aby + abz * abz;
+      if (abLenSq < 1e-5) continue;
+
+      const tRaw =
+        ((start.x - a.x) * abx + (start.y - a.y) * aby + (start.z - a.z) * abz) / abLenSq;
+      const t = Math.max(0, Math.min(1, tRaw));
+      const proj: Vec3Tuple = {
+        x: a.x + abx * t,
+        y: a.y + aby * t,
+        z: a.z + abz * t,
+      };
+      const dist = Math.hypot(proj.x - start.x, proj.y - start.y, proj.z - start.z);
+      // Skip join points right at the very tip of the fixture (< 0.25 m remaining)
+      const distToTarget = Math.hypot(target.x - proj.x, target.y - proj.y, target.z - proj.z);
+      if (distToTarget < 0.25) continue;
+
+      // Prefer joining earlier along the cold path when distances are comparable
+      const score = dist + k * 0.2;
+      if (score < bestScore) {
+        bestScore = score;
+        bestSegIdx = k;
+        bestPoint = proj;
+      }
+    }
+
+    if (bestSegIdx >= 0) {
+      // If leaving sourcePort along the same axis/direction as the joined companion segment,
+      // advance the join point slightly forward by the exit stub so we never double back
+      const joinA = companionPts[bestSegIdx];
+      const joinB = companionPts[bestSegIdx + 1];
+      const segVec = {
+        x: joinB.x - joinA.x,
+        y: joinB.y - joinA.y,
+        z: joinB.z - joinA.z,
+      };
+      const segLen = Math.hypot(segVec.x, segVec.y, segVec.z);
+      const srcV = DIR_VEC[sourcePort.dir];
+      const joinPt = { ...bestPoint };
+      if (segLen > 0.45 && dotVec(normalizeVec(segVec), srcV) > 0.9) {
+        const srcAx = axisOf(sourcePort.dir);
+        const targetAhead = (joinB[srcAx] - joinPt[srcAx]) * signOf(sourcePort.dir);
+        const stubAdvance = Math.min(0.36, Math.max(0, targetAhead - 0.1));
+        joinPt[srcAx] += signOf(sourcePort.dir) * stubAdvance;
+      }
+
+      routeToPoint(joinPt, true);
+
+      // Walk the remaining companion polyline segments in parallel right into targetPort.pos
+      for (let k = bestSegIdx + 1; k < companionPts.length; k++) {
+        const nextPt = companionPts[k];
+        const dx = nextPt.x - cur.x;
+        const dy = nextPt.y - cur.y;
+        const dz = nextPt.z - cur.z;
+        const ax: 'x' | 'y' | 'z' =
+          Math.abs(dx) >= Math.abs(dy) && Math.abs(dx) >= Math.abs(dz)
+            ? 'x'
+            : Math.abs(dy) >= Math.abs(dx) && Math.abs(dy) >= Math.abs(dz)
+            ? 'y'
+            : 'z';
+        const dMain = nextPt[ax] - cur[ax];
+        if (Math.abs(dMain) > 0.06) {
+          pushSeg(axisKey(ax, dMain), Math.abs(dMain));
+        }
+        for (const other of ['x', 'z', 'y'] as const) {
+          if (other === ax) continue;
+          const dOther = nextPt[other] - cur[other];
+          if (Math.abs(dOther) > 0.06) {
+            pushSeg(axisKey(other, dOther), Math.abs(dOther));
+          }
+        }
+      }
+      followedCompanion = true;
+    }
   }
 
-  // Step 2: align remaining orthogonal axes neatly (horizontal X/Z first, then vertical Y)
-  const order: Array<'x' | 'z' | 'y'> = ['x', 'z', 'y'];
-  for (const ax of order) {
-    const d = target[ax] - cur[ax];
-    if (Math.abs(d) > 0.08) {
-      pushSeg(axisKey(ax, d), Math.abs(d));
-    }
+  // Fallback: direct orthogonal route if no companion branch exists
+  if (!followedCompanion) {
+    routeToPoint(target, true);
   }
 
   // Edge case: source and target almost coincide
@@ -1065,7 +1315,19 @@ export function buildAutoRouteNodes(
     rawSegs.push({ dir: sourcePort.dir, len: 0.25 });
   }
 
-  // Track exact geometric cursor matching computeBuilderLayout() end-to-end
+  // Build cumulative target corner points from rawSegs so every elbow arm is accounted for cleanly
+  const segGoals: Vec3Tuple[] = [];
+  const acc: Vec3Tuple = { ...start };
+  for (const s of rawSegs) {
+    const v = DIR_VEC[s.dir];
+    acc.x += v.x * s.len;
+    acc.y += v.y * s.len;
+    acc.z += v.z * s.len;
+    segGoals.push({ ...acc });
+  }
+  segGoals[segGoals.length - 1] = { ...target };
+
+  // Emit real tube + 90° elbow nodes tracking exact geometric cursor matching computeBuilderLayout()
   const nodes: BuilderNode[] = [];
   const baseStamp = Date.now().toString(36);
   let parentId = sourcePort.nodeId;
@@ -1085,6 +1347,7 @@ export function buildAutoRouteNodes(
   for (let i = 0; i < rawSegs.length; i++) {
     const seg = rawSegs[i];
     const isLast = i === rawSegs.length - 1;
+    const goal = segGoals[i];
 
     // Insert 90° elbow(s) when direction changes
     if (seg.dir !== curDir) {
@@ -1117,13 +1380,11 @@ export function buildAutoRouteNodes(
 
     // Compute exact remaining distance along seg.dir accounting for any upcoming elbow arm
     const ax = axisOf(seg.dir);
-    const remainingAlongSeg = (target[ax] - geomCur[ax]) * signOf(seg.dir);
+    const remainingAlongSeg = (goal[ax] - geomCur[ax]) * signOf(seg.dir);
     const nextTurns = !isLast && rawSegs[i + 1].dir !== seg.dir;
-    const rawLen = i === 0 && !isLast && rawSegs[i + 1].dir !== seg.dir && initialDelta * signOf(sourcePort.dir) <= 0.35
-      ? seg.len - arm
-      : remainingAlongSeg - (nextTurns ? arm : 0);
+    const rawLen = remainingAlongSeg - (nextTurns ? arm : 0);
 
-    // Emit tube when needed (always emit a final connecting tube so connectsToFixture attaches cleanly)
+    // Emit tube when needed (always emit final connecting tube so connectsToFixture attaches cleanly)
     const shouldEmit = isLast || rawLen >= 0.03;
     if (shouldEmit) {
       const tubeLen = Math.max(0.02, Math.round(Math.max(0.02, rawLen) * 100) / 100);
@@ -1158,7 +1419,7 @@ export function buildAutoRouteNodes(
     }
   }
 
-  return { nodes, totalMeters, elbowCount };
+  return { nodes, totalMeters, elbowCount, followedCompanion };
 }
 
 export function getDescendantIds(network: BuilderNetwork, rootId: string): Set<string> {
