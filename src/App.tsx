@@ -47,13 +47,21 @@ import {
 import { BuilderNetwork } from './types/builder3d';
 import { AppTab, CatalogItem, DEFAULT_PREFS, ProjectState } from './types/plumbing';
 import {
+  createEmptyNetwork,
+  createStarterNetwork,
+  loadBuilderNetwork,
   mergeBuilderIntoProjectState,
   projectBuilderToSchema,
+  saveBuilderNetwork,
+  syncSchemaChangesToBuilder,
 } from './utils/builder3dLayout';
 import { exportProjectJson, parseImportedProjectJson } from './utils/export';
 
 export default function App() {
   const [state, setState] = useState<ProjectState>(() => loadProject());
+  const [builderNetwork, setBuilderNetwork] = useState<BuilderNetwork>(() =>
+    loadBuilderNetwork()
+  );
   const [catalog, setCatalog] = useState<CatalogItem[]>(() =>
     loadCatalog(STORAGE_KEY_CATALOG)
   );
@@ -79,11 +87,13 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const resumedUidRef = useRef<string | null>(null);
   const stateRef = useRef(state);
+  const builderRef = useRef(builderNetwork);
   const dirtyRef = useRef(isDirty);
   const activeIdRef = useRef(activeProjectId);
   const userRef = useRef<User | null>(user);
 
   stateRef.current = state;
+  builderRef.current = builderNetwork;
   dirtyRef.current = isDirty;
   activeIdRef.current = activeProjectId;
   userRef.current = user;
@@ -91,6 +101,10 @@ export default function App() {
   useEffect(() => {
     saveProject(state);
   }, [state]);
+
+  useEffect(() => {
+    saveBuilderNetwork(builderNetwork);
+  }, [builderNetwork]);
 
   useEffect(() => {
     saveLocalActiveProjectId(activeProjectId);
@@ -180,35 +194,54 @@ export default function App() {
 
   const handleCommit = useCallback(
     (next: ProjectState, pushHistory = false) => {
+      const prev = stateRef.current;
       if (pushHistory) {
-        setHistory((prev) => [...prev.slice(-79), state]);
+        setHistory((h) => [...h.slice(-79), prev]);
         setFuture([]);
       }
       setState(next);
+      // Sync 2D schema / lines / collectors / outlets edits back into the linked 3D network
+      const synced3d = syncSchemaChangesToBuilder(builderRef.current, prev, next);
+      if (synced3d) {
+        setBuilderNetwork(synced3d);
+      }
       if (userRef.current) setIsDirty(true);
     },
-    [state]
+    []
   );
+
+  const handleBuilderNetworkChange = useCallback((nextNet: BuilderNetwork) => {
+    setBuilderNetwork(nextNet);
+    const { nextState } = projectBuilderToSchema(stateRef.current, nextNet);
+    setState(nextState);
+    if (userRef.current) setIsDirty(true);
+  }, []);
 
   const handleUndo = useCallback(() => {
     setHistory((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
-      setFuture((f) => [...f.slice(-79), state]);
+      const cur = stateRef.current;
+      setFuture((f) => [...f.slice(-79), cur]);
       setState(last);
+      const synced3d = syncSchemaChangesToBuilder(builderRef.current, cur, last);
+      if (synced3d) setBuilderNetwork(synced3d);
       return prev.slice(0, -1);
     });
-  }, [state]);
+  }, []);
 
   const handleRedo = useCallback(() => {
     setFuture((prev) => {
       if (prev.length === 0) return prev;
       const next = prev[prev.length - 1];
-      setHistory((h) => [...h.slice(-79), state]);
+      const cur = stateRef.current;
+      setHistory((h) => [...h.slice(-79), cur]);
       setState(next);
+      const synced3d = syncSchemaChangesToBuilder(builderRef.current, cur, next);
+      if (synced3d) setBuilderNetwork(synced3d);
       return prev.slice(0, -1);
     });
-  }, [state]);
+  }, []);
 
   const handleJumpToLine = useCallback((lineId: string) => {
     setHighlightedLineId(lineId);
@@ -232,6 +265,7 @@ export default function App() {
         },
       },
     }));
+    setBuilderNetwork((prev) => ({ ...prev, name }));
     if (userRef.current) setIsDirty(true);
   };
 
@@ -472,12 +506,14 @@ export default function App() {
     setHistory((prev) => [...prev.slice(-79), state]);
     setFuture([]);
     setState(createDefaultProject());
+    setBuilderNetwork(createStarterNetwork());
     setConfirmReset(false);
-    setNotice({ text: 'Schéma d’origine restauré (Annuler possible).', tone: 'ok' });
+    setNotice({ text: 'Schéma et exemple 3D d’origine restaurés.', tone: 'ok' });
   };
 
-  const handleStartBlankProject = () => {
-    setHistory((prev) => [...prev.slice(-79), state]);
+  const handleStartBlankProject = useCallback(() => {
+    const empty3d = createEmptyNetwork('Nouveau projet');
+    setHistory((prev) => [...prev.slice(-79), stateRef.current]);
     setFuture([]);
     setState({
       D: [],
@@ -490,10 +526,12 @@ export default function App() {
         prefs: { ...DEFAULT_PREFS, projectName: 'Nouveau projet' },
       },
     });
+    setBuilderNetwork(empty3d);
+    saveBuilderNetwork(empty3d);
     setActiveProjectId(null);
     setConfirmBlank(false);
-    setNotice({ text: 'Nouveau projet vierge créé (Annuler possible).', tone: 'ok' });
-  };
+    setNotice({ text: 'Nouveau projet vierge créé (2D et 3D remis à 0).', tone: 'ok' });
+  }, []);
 
   const handleExportBuilderToProject = useCallback(
     (network: BuilderNetwork) => {
@@ -734,6 +772,9 @@ export default function App() {
 
         {activeTab === 'builder3d' && (
           <Builder3DView
+            network={builderNetwork}
+            onChangeNetwork={handleBuilderNetworkChange}
+            onResetToEmpty={handleStartBlankProject}
             onExportToProject={handleExportBuilderToProject}
             onProjectToSchema={handleProjectBuilderToSchema}
           />

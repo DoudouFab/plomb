@@ -49,13 +49,11 @@ import {
   getRelativeDirOptions,
   connectPipesToCollector,
   groupValvesIntoCollector,
-  loadBuilderNetwork,
   nearestDirKey,
   normalizeAngleDeg,
   oppositeDir,
   perpendicularDirs,
   resolveCollectorOutletDir,
-  saveBuilderNetwork,
 } from '../utils/builder3dLayout';
 import {
   PlumbingMaterialLib,
@@ -66,6 +64,9 @@ import {
 } from './builder3d/plumbingModels3d';
 
 interface Builder3DViewProps {
+  network: BuilderNetwork;
+  onChangeNetwork: (next: BuilderNetwork) => void;
+  onResetToEmpty?: () => void;
   onExportToProject: (network: BuilderNetwork) => void;
   onProjectToSchema: (network: BuilderNetwork) => void;
 }
@@ -77,10 +78,12 @@ const _targetVec = new THREE.Vector3();
 const _camGoal = new THREE.Vector3();
 
 export const Builder3DView: React.FC<Builder3DViewProps> = ({
+  network,
+  onChangeNetwork,
+  onResetToEmpty,
   onExportToProject,
   onProjectToSchema,
 }) => {
-  const [network, setNetwork] = useState<BuilderNetwork>(() => loadBuilderNetwork());
   const [history, setHistory] = useState<BuilderNetwork[]>([]);
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [activePortKey, setActivePortKey] = useState<string | null>(null);
@@ -119,9 +122,23 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const setCamGoalRef = useRef<((pos: THREE.Vector3, target: THREE.Vector3) => void) | null>(null);
   const onPickRef = useRef<(nodeId: string | null, portKey: string | null, additive?: boolean) => void>(() => {});
 
+  const resetTransientState = useCallback(() => {
+    setHistory([]);
+    setSelectedNodeIds([]);
+    setEditingNode(false);
+    setActivePortKey(null);
+    setRouteTargetKey('');
+    setTargetCollectorId('');
+    setRouteNotice(null);
+  }, []);
+
+  // When parent resets network to empty (e.g., global "Repartir de 0"), clear 3D local UI state cleanly
   useEffect(() => {
-    saveBuilderNetwork(network);
-  }, [network]);
+    if (network.nodes.length === 0) {
+      resetTransientState();
+      lastSyncedPortRef.current = '';
+    }
+  }, [network.nodes.length, resetTransientState]);
 
   const layout = useMemo(() => computeBuilderLayout(network), [network]);
   const bom = useMemo(() => computeBuilderBom(network), [network]);
@@ -562,14 +579,14 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
 
   const commitNetwork = (next: BuilderNetwork) => {
     setHistory((prev) => [...prev.slice(-39), network]);
-    setNetwork(next);
+    onChangeNetwork(next);
   };
 
   const handleUndo = () => {
     if (history.length === 0) return;
     const prev = history[history.length - 1];
     setHistory((h) => h.slice(0, -1));
-    setNetwork(prev);
+    onChangeNetwork(prev);
     setSelectedNodeIds([]);
     setEditingNode(false);
   };
@@ -916,7 +933,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
             type="button"
             onClick={() => onProjectToSchema(network)}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-white bg-[#174A86] hover:bg-[#123c6e] rounded-md cursor-pointer whitespace-nowrap transition-colors"
-            title="Transcrire le chemin 3D vers le schéma 2D"
+            title="Lié en direct au schéma 2D — cliquer pour l’ouvrir"
           >
             <Layers className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Schéma 2D</span>
@@ -965,9 +982,9 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  commitNetwork(createStarterNetwork());
-                  setSelectedNodeIds([]);
-                  setEditingNode(false);
+                  const starter = createStarterNetwork();
+                  resetTransientState();
+                  onChangeNetwork(starter);
                   setActivePortKey('n-col-ec:0');
                   setWaterType('c');
                   setShowMoreMenu(false);
@@ -1043,7 +1060,44 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         ))}
       </div>
 
+      {/* Empty state overlay when the 3D network has been reset to 0 pieces */}
+      {network.nodes.length === 0 && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
+          <div className="pointer-events-auto bg-white border border-slate-200 rounded-xl shadow-lg p-5 max-w-sm w-full text-center space-y-3">
+            <h2 className="text-sm font-semibold text-[#0F2F57]">Réseau 3D vierge</h2>
+            <p className="text-xs text-slate-600">
+              Choisissez un point de départ pour construire le réseau (synchronisé en direct avec le schéma 2D).
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowBlankModal(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#174A86] hover:bg-[#123c6e] rounded-md cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Choisir un départ
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const starter = createStarterNetwork();
+                  resetTransientState();
+                  onChangeNetwork(starter);
+                  setActivePortKey('n-col-ec:0');
+                  setWaterType('c');
+                  setTimeout(() => frameCamera('iso'), 40);
+                }}
+                className="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer"
+              >
+                Charger l’exemple
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Calm, single-mode collapsible Bottom Dock */}
+      {network.nodes.length > 0 && (
       <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 w-[min(900px,95vw)] flex flex-col items-center">
         {!dockOpen ? (
           <button
@@ -2018,6 +2072,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Live BOM & Export Modal */}
       {showBomModal && (
@@ -2178,29 +2233,46 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                 </div>
               </div>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowBlankModal(false)}
-                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
-              >
-                Annuler
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const blank = createBlankNetwork(blankStart, blankDia, blankWater);
-                  commitNetwork(blank);
-                  setSelectedNodeIds([]);
-                  setEditingNode(false);
-                  setActivePortKey(`${blank.nodes[0].id}:0`);
-                  setShowBlankModal(false);
-                  setTimeout(() => frameCamera('iso'), 40);
-                }}
-                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#174A86] rounded-md hover:bg-[#123c6e] cursor-pointer"
-              >
-                Démarrer
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              {onResetToEmpty ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetTransientState();
+                    onResetToEmpty();
+                    setShowBlankModal(false);
+                    setTimeout(() => frameCamera('iso'), 40);
+                  }}
+                  className="text-xs font-medium text-red-700 hover:underline cursor-pointer"
+                >
+                  Tout vider (0 pièce)
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowBlankModal(false)}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blank = createBlankNetwork(blankStart, blankDia, blankWater);
+                    resetTransientState();
+                    onChangeNetwork(blank);
+                    setActivePortKey(`${blank.nodes[0].id}:0`);
+                    setShowBlankModal(false);
+                    setTimeout(() => frameCamera('iso'), 40);
+                  }}
+                  className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#174A86] rounded-md hover:bg-[#123c6e] cursor-pointer"
+                >
+                  Démarrer
+                </button>
+              </div>
             </div>
           </div>
         </div>

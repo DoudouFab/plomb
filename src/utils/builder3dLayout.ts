@@ -538,6 +538,13 @@ export function createStarterNetwork(): BuilderNetwork {
   };
 }
 
+export function createEmptyNetwork(name = 'Nouveau réseau 3D'): BuilderNetwork {
+  return {
+    name,
+    nodes: [],
+  };
+}
+
 export function createBlankNetwork(
   startType: StartFixtureType = 'compteur_m_20_27',
   diameter: BuilderDiameter = '26',
@@ -585,8 +592,14 @@ export function loadBuilderNetwork(): BuilderNetwork {
     const raw = localStorage.getItem(STORAGE_KEY_BUILDER3D);
     if (!raw) return createStarterNetwork();
     const parsed = JSON.parse(raw) as Partial<BuilderNetwork>;
-    if (!parsed || !Array.isArray(parsed.nodes) || parsed.nodes.length === 0) {
+    if (!parsed || !Array.isArray(parsed.nodes)) {
       return createStarterNetwork();
+    }
+    if (parsed.nodes.length === 0) {
+      return {
+        name: typeof parsed.name === 'string' && parsed.name ? parsed.name : 'Nouveau réseau 3D',
+        nodes: [],
+      };
     }
     let nodes = parsed.nodes as BuilderNode[];
 
@@ -2036,6 +2049,42 @@ export function projectBuilderToSchema(
   collectorCount: number;
   outletCount: number;
 } {
+  // Preserve any manual (non-b3d-*) items in the 2D project
+  const manualLines = state.S.L.filter((l) => !l.id.startsWith('b3d-'));
+  const manualCollectors = state.S.C.filter((c) => !c.id.startsWith('b3d-'));
+  const manualOutlets = (state.S.O || []).filter((o) => !o.id.startsWith('b3d-'));
+  const prevOutletById = new Map<string, OutletPoint>();
+  (state.S.O || []).forEach((o) => {
+    if (o.id.startsWith('b3d-o-')) prevOutletById.set(o.id, o);
+  });
+
+  // If the 3D network was reset to empty, cleanly clear generated 3D items while preserving manual entries
+  if (network.nodes.length === 0) {
+    const had3dHeader = state.D.some(
+      (el) => el.t === 't' && el.s.startsWith('Schéma issu de Création 3D')
+    );
+    const had3dLinked =
+      state.S.L.some((l) => l.id.startsWith('b3d-')) ||
+      state.S.C.some((c) => c.id.startsWith('b3d-')) ||
+      (state.S.O || []).some((o) => o.id.startsWith('b3d-'));
+    return {
+      nextState: {
+        D: had3dHeader || had3dLinked ? [] : state.D,
+        S: {
+          ...state.S,
+          L: manualLines,
+          C: manualCollectors,
+          X: state.S.X,
+          O: manualOutlets,
+          ok: state.S.ok,
+        },
+      },
+      pipeCount: 0,
+      collectorCount: 0,
+      outletCount: 0,
+    };
+  }
+
   const layout = computeBuilderLayout(network);
   const bom = computeBuilderBom(network);
 
@@ -2159,7 +2208,6 @@ export function projectBuilderToSchema(
         r: 0,
       });
     } else if (n.kind === 'coude') {
-      // Attach elbow count to its parent tube line if available
       const pid = n.parentId;
       if (pid && lineIdByNode.has(pid)) {
         const parentLine = lines.find((l) => l.id === lineIdByNode.get(pid));
@@ -2205,9 +2253,7 @@ export function projectBuilderToSchema(
       });
     } else if (n.kind === 'collecteur') {
       const colId = `b3d-c-${n.id}`;
-      // Manifold spine along its axial end-fed run
       elements.push({ t: 'p', c: n.water, p: [p0, p1] });
-      // Side outlet ports (index < ways) get stub pipes + linked valves inside collector box
       const ways = Math.max(2, Math.min(8, Math.round(n.ways || 4)));
       const vIn = DIR_VEC[pl.inDir];
       pl.ports.slice(0, ways).forEach((port, idx) => {
@@ -2251,22 +2297,28 @@ export function projectBuilderToSchema(
         ? 'rac-male-26-2027'
         : 'rac-male-26-2634';
       elements.push({ t: 'p', c: n.water, p: [p0, p1] });
+      const oid = `b3d-o-${n.id}`;
+      const prevO = prevOutletById.get(oid);
+      const keepCustom = prevO && prevO.diameter === normD && prevO.presentType === presentType;
       outlets.push({
-        id: `b3d-o-${n.id}`,
+        id: oid,
         name: n.label,
         kind: 'alimentation',
         water: n.water,
         x: p0[0],
         y: p0[1],
         diameter: normD,
-        mounting: 'apparent',
+        mounting: keepCustom ? prevO.mounting : 'apparent',
         presentType,
-        presentStatus: 'existant',
-        presentQty: 1,
-        adapterStatus: 'a_acheter',
-        adapterLabel,
-        adapterQty: 1,
-        adapterCatalogId,
+        presentStatus: keepCustom ? prevO.presentStatus : 'existant',
+        presentQty: keepCustom ? prevO.presentQty : 1,
+        ...(keepCustom && prevO.presentLabel ? { presentLabel: prevO.presentLabel } : {}),
+        ...(keepCustom && prevO.presentCatalogId ? { presentCatalogId: prevO.presentCatalogId } : {}),
+        adapterStatus: keepCustom ? prevO.adapterStatus : 'a_acheter',
+        adapterLabel: keepCustom ? prevO.adapterLabel : adapterLabel,
+        adapterQty: keepCustom ? prevO.adapterQty : 1,
+        adapterCatalogId: keepCustom ? prevO.adapterCatalogId : adapterCatalogId,
+        ...(keepCustom && prevO.notes ? { notes: prevO.notes } : {}),
         configured: true,
       });
       elements.push({
@@ -2281,6 +2333,8 @@ export function projectBuilderToSchema(
       const isCE = n.terminalType === 'chauffe_eau';
       const isDual = isDualWaterFixture(n.terminalType);
       const is34 = isCE || n.terminalType === 'raccord_f_20_27';
+      const defaultPresentType = is34 ? 'm_20_27' : 'm_15_21';
+      const defaultMounting = n.terminalType === 'applique_cloison' ? 'cloison_creuse' : 'apparent';
       const adapterCatalogId = isCE
         ? normD === '16'
           ? 'rac-ecrou-16-2027'
@@ -2300,30 +2354,37 @@ export function projectBuilderToSchema(
         const secondPort = pl.ports.find((p) => p.role === 'fixture_target');
         if (secondPort) {
           const pSecond = to2d(secondPort.pos);
-          // Subtle marker link showing the dual EF/EC connection point on the fixture
           elements.push({ t: 'p', c: secondPort.water, p: [p1, pSecond] });
         }
       }
+      const oid = `b3d-o-${n.id}`;
+      const prevO = prevOutletById.get(oid);
+      const keepCustom = prevO && prevO.diameter === normD && prevO.mounting === defaultMounting;
       outlets.push({
-        id: `b3d-o-${n.id}`,
+        id: oid,
         name: isCE ? `${n.label} (EF → EC)` : n.label,
         kind: 'appareil',
         water: isCE || isDual ? 'fc' : n.water,
         x: p1[0],
         y: p1[1],
         diameter: normD,
-        mounting: n.terminalType === 'applique_cloison' ? 'cloison_creuse' : 'apparent',
-        presentType: is34 ? 'm_20_27' : 'm_15_21',
-        presentStatus: 'fourni',
-        presentQty: isDual || isCE ? 2 : 1,
-        adapterStatus: 'a_acheter',
-        adapterLabel: isCE
+        mounting: keepCustom ? prevO.mounting : defaultMounting,
+        presentType: keepCustom ? prevO.presentType : defaultPresentType,
+        presentStatus: keepCustom ? prevO.presentStatus : 'fourni',
+        presentQty: keepCustom ? prevO.presentQty : isDual || isCE ? 2 : 1,
+        ...(keepCustom && prevO.presentLabel ? { presentLabel: prevO.presentLabel } : {}),
+        ...(keepCustom && prevO.presentCatalogId ? { presentCatalogId: prevO.presentCatalogId } : {}),
+        adapterStatus: keepCustom ? prevO.adapterStatus : 'a_acheter',
+        adapterLabel: keepCustom
+          ? prevO.adapterLabel
+          : isCE
           ? `Raccord multicouche à sertir écrou tournant F Ø${normD} — 3/4" (20×27)`
           : n.terminalType === 'applique_cloison'
           ? `Kit applique cloison creuse multicouche Ø${normD} — 1/2" (15×21)`
           : `Raccord multicouche à sertir écrou tournant F Ø${normD} — 1/2" (15×21)`,
-        adapterQty: isDual || isCE ? 2 : 1,
-        adapterCatalogId,
+        adapterQty: keepCustom ? prevO.adapterQty : isDual || isCE ? 2 : 1,
+        adapterCatalogId: keepCustom ? prevO.adapterCatalogId : adapterCatalogId,
+        ...(keepCustom && prevO.notes ? { notes: prevO.notes } : {}),
         configured: true,
       });
       elements.push({
@@ -2341,16 +2402,208 @@ export function projectBuilderToSchema(
       D: elements,
       S: {
         ...state.S,
-        L: lines,
-        C: collectors,
+        L: [...manualLines, ...lines],
+        C: [...manualCollectors, ...collectors],
         X: state.S.X,
-        O: outlets,
+        O: [...manualOutlets, ...outlets],
         ok: state.S.ok,
       },
     },
     pipeCount,
     collectorCount: collectors.length,
     outletCount: outlets.length,
+  };
+}
+
+/**
+ * Propagates edits made in the 2D schema / lines / collectors / outlets back into
+ * the linked 3D BuilderNetwork (matched deterministically via b3d-l-*, b3d-c-*, b3d-o-* IDs).
+ * Returns null if no 3D node changed so callers avoid unnecessary re-renders or loops.
+ */
+export function syncSchemaChangesToBuilder(
+  prevBuilder: BuilderNetwork,
+  prevState: ProjectState,
+  nextState: ProjectState
+): BuilderNetwork | null {
+  if (prevBuilder.nodes.length === 0) return null;
+
+  let changed = false;
+
+  // Map latest 2D records by linked 3D node id
+  const lineByNodeId = new Map<string, WaterLine>();
+  const prevLineIds = new Set<string>();
+  prevState.S.L.forEach((l) => {
+    if (l.id.startsWith('b3d-l-')) prevLineIds.add(l.id.slice('b3d-l-'.length));
+  });
+  nextState.S.L.forEach((l) => {
+    if (l.id.startsWith('b3d-l-')) lineByNodeId.set(l.id.slice('b3d-l-'.length), l);
+  });
+
+  const colByNodeId = new Map<string, Collector>();
+  const prevColIds = new Set<string>();
+  prevState.S.C.forEach((c) => {
+    if (c.id.startsWith('b3d-c-')) prevColIds.add(c.id.slice('b3d-c-'.length));
+  });
+  nextState.S.C.forEach((c) => {
+    if (c.id.startsWith('b3d-c-')) colByNodeId.set(c.id.slice('b3d-c-'.length), c);
+  });
+
+  const outletByNodeId = new Map<string, OutletPoint>();
+  (nextState.S.O || []).forEach((o) => {
+    if (o.id.startsWith('b3d-o-')) outletByNodeId.set(o.id.slice('b3d-o-'.length), o);
+  });
+
+  const pipeWaterByNodeId = new Map<string, 'f' | 'c'>();
+  nextState.D.forEach((el) => {
+    if (el.t === 'p' && el.l && el.l.startsWith('b3d-l-')) {
+      pipeWaterByNodeId.set(el.l.slice('b3d-l-'.length), el.c);
+    }
+  });
+
+  // Detect deletions of 3D-linked tubes or collectors in 2D
+  const toDelete = new Set<string>();
+  prevBuilder.nodes.forEach((n) => {
+    if (!n.parentId) return; // Never delete root node from a 2D line/collector deletion
+    if (n.kind === 'tube' && prevLineIds.has(n.id) && !lineByNodeId.has(n.id)) {
+      getDescendantIds(prevBuilder, n.id).forEach((id) => toDelete.add(id));
+    }
+    if (n.kind === 'collecteur' && prevColIds.has(n.id) && !colByNodeId.has(n.id)) {
+      getDescendantIds(prevBuilder, n.id).forEach((id) => toDelete.add(id));
+    }
+  });
+
+  const remaining =
+    toDelete.size > 0
+      ? prevBuilder.nodes.filter((n) => !toDelete.has(n.id))
+      : prevBuilder.nodes;
+  if (toDelete.size > 0) changed = true;
+
+  const nextNodes = remaining.map((n) => {
+    if (n.kind === 'tube') {
+      const line = lineByNodeId.get(n.id);
+      if (!line) return n;
+      const nextLen = Math.max(0.02, Math.min(40, Math.round((Number(line.m) || 0) * 100) / 100));
+      const nextDia: BuilderDiameter = line.d;
+      const nextFinish: TubeFinish = line.finish || n.finish || 'gaine';
+      const nextLabel = line.n || n.label;
+      const nextWater = pipeWaterByNodeId.get(n.id) || n.water;
+      const curDiaNorm = normalizeCatalogDiameter(n.diameter);
+      const diaChanged = curDiaNorm !== nextDia;
+      if (
+        (n.lengthM ?? 0) !== nextLen ||
+        diaChanged ||
+        (n.finish || 'gaine') !== nextFinish ||
+        n.label !== nextLabel ||
+        n.water !== nextWater
+      ) {
+        changed = true;
+        return {
+          ...n,
+          lengthM: nextLen,
+          diameter: diaChanged ? nextDia : n.diameter,
+          finish: nextFinish,
+          label: nextLabel,
+          water: nextWater,
+        };
+      }
+      return n;
+    }
+
+    if (n.kind === 'collecteur') {
+      const col = colByNodeId.get(n.id);
+      if (!col) return n;
+      const nextWays = Math.max(2, Math.min(8, Math.round(col.v || 4)));
+      const nextDia: BuilderDiameter = col.d;
+      const nextWater: 'f' | 'c' = col.f === 'chaud' ? 'c' : 'f';
+      const nextLabel = col.n || n.label;
+      const curDiaNorm = normalizeCatalogDiameter(n.diameter);
+      const diaChanged = curDiaNorm !== nextDia;
+      if (
+        (n.ways || 4) !== nextWays ||
+        diaChanged ||
+        n.water !== nextWater ||
+        n.label !== nextLabel
+      ) {
+        changed = true;
+        return {
+          ...n,
+          ways: nextWays,
+          diameter: diaChanged ? nextDia : n.diameter,
+          water: nextWater,
+          label: nextLabel,
+        };
+      }
+      return n;
+    }
+
+    if (n.kind === 'compteur') {
+      const o = outletByNodeId.get(n.id);
+      if (!o) return n;
+      const curDiaNorm = normalizeCatalogDiameter(n.diameter);
+      const diaChanged = curDiaNorm !== o.diameter;
+      const nextWater: 'f' | 'c' = o.water === 'c' ? 'c' : 'f';
+      const nextStartType: StartFixtureType =
+        o.presentType === 'm_20_27'
+          ? 'compteur_m_20_27'
+          : o.presentType === 'f_20_27'
+          ? 'compteur_f_20_27'
+          : o.presentType === 'f_26_34'
+          ? 'compteur_f_26_34'
+          : n.startType || 'compteur_m_20_27';
+      const nextLabel = o.name || n.label;
+      if (
+        diaChanged ||
+        n.water !== nextWater ||
+        (n.startType || 'compteur_m_20_27') !== nextStartType ||
+        n.label !== nextLabel
+      ) {
+        changed = true;
+        return {
+          ...n,
+          diameter: diaChanged ? o.diameter : n.diameter,
+          water: nextWater,
+          startType: nextStartType,
+          label: nextLabel,
+        };
+      }
+      return n;
+    }
+
+    if (n.kind === 'raccord') {
+      const o = outletByNodeId.get(n.id);
+      if (!o) return n;
+      const isCE = n.terminalType === 'chauffe_eau';
+      const cleanedName = isCE ? o.name.replace(/\s*\(EF\s*→\s*EC\)\s*$/i, '') : o.name;
+      const nextLabel = cleanedName || n.label;
+      const curDiaNorm = normalizeCatalogDiameter(n.diameter);
+      const diaChanged = curDiaNorm !== o.diameter;
+      const nextWater = o.water === 'fc' ? n.water : o.water;
+      if (diaChanged || n.label !== nextLabel || n.water !== nextWater) {
+        changed = true;
+        return {
+          ...n,
+          diameter: diaChanged ? o.diameter : n.diameter,
+          label: nextLabel,
+          water: nextWater,
+        };
+      }
+      return n;
+    }
+
+    return n;
+  });
+
+  const nextProjectName = nextState.S.prefs?.projectName;
+  const nameChanged =
+    typeof nextProjectName === 'string' &&
+    nextProjectName.trim() !== '' &&
+    nextProjectName !== prevBuilder.name;
+  if (nameChanged) changed = true;
+
+  if (!changed) return null;
+  return {
+    name: nameChanged ? nextProjectName! : prevBuilder.name,
+    nodes: nextNodes,
   };
 }
 
