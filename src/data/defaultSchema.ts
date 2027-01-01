@@ -326,13 +326,14 @@ export function createDefaultProject(): ProjectState {
 }
 
 export function resolveLabelText(raw: string, data: ProjectData): string {
-  return raw.replace(/\{(#?)(\w+)\}/g, (match, isCol: string, id: string) => {
-    if (isCol) {
+  return raw.replace(/\{([#@]?)([-\w]+)\}/g, (match, prefix: string, id: string) => {
+    if (prefix === '#') {
       const c = data.C.find((x) => x.id === id);
       return c ? String(c.v) : match;
     }
     const l = data.L.find((x) => x.id === id);
     if (!l) return match;
+    if (prefix === '@') return `Ø${l.d}`;
     return `Ø${l.d}${l.m ? ` (${l.m} m)` : ''}`;
   });
 }

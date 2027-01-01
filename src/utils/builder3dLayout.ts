@@ -2702,29 +2702,6 @@ export function projectBuilderToSchema(
     });
   };
 
-  // Helper: classify whether a collector should be drawn as a compact vertical comb bar
-  // (all connected children are simple terminal fixtures / dead-ends, like WC/LM or SDB manifolds in the sketch)
-  const isTerminalCombCollector = (colNode: BuilderNode): boolean => {
-    const ways = Math.max(2, Math.min(8, Math.round(colNode.ways || 4)));
-    let occupied = 0;
-    for (let w = 0; w <= ways; w++) {
-      const r = runsByFromPort.get(`${colNode.id}:${w}`);
-      if (!r) continue;
-      occupied++;
-      if (!r.toNodeId) continue;
-      const target = nodeById.get(r.toNodeId);
-      if (
-        target &&
-        (target.kind === 'collecteur' ||
-          target.kind === 'te' ||
-          (target.kind === 'raccord' && target.terminalType === 'chauffe_eau'))
-      ) {
-        return false;
-      }
-    }
-    return occupied >= 0;
-  };
-
   const getChildRuns = (node: BuilderNode): { portIndex: number; run: SimplifiedRun }[] => {
     const res: { portIndex: number; run: SimplifiedRun }[] = [];
     const maxP =
@@ -2748,320 +2725,118 @@ export function projectBuilderToSchema(
     return cleaned.length > 22 ? `${cleaned.slice(0, 20)}…` : cleaned;
   };
 
-  const shortLineToken = (run: SimplifiedRun): string => {
-    const lid = lineIdByRun.get(run);
-    return lid ? `{${lid}}` : `Ø${run.diameter}`;
+  const shortCollectorTitle = (colNode: BuilderNode, colId: string): string => {
+    const raw = (colNode.label || 'Collecteur').trim();
+    return /\bvoies?\b/i.test(raw)
+      ? raw.replace(/\b\d+\s*voies?\b/i, `{#${colId}} voies`)
+      : `${raw} ({#${colId}} voies)`;
   };
 
-  // Detect chauffe-eau feeding a hot collector directly on a branch of a main cold collector
-  // so we can render the hot collector as a parallel red horizontal bus bar just above the cold bar (matching the croquis!)
-  interface PairedHotBus {
-    ceNode: BuilderNode;
-    ceInRun: SimplifiedRun;
-    hotRun: SimplifiedRun;
-    hotColNode: BuilderNode;
-  }
-  const pairedHotByColdColId = new Map<string, PairedHotBus>();
-  const skipRunKeys = new Set<string>();
+  /** Diameter-only token for unifilaire diagram (never displays pipe lengths or elbow counts). */
+  const unifilaireDiaToken = (run: SimplifiedRun): string => {
+    const lid = lineIdByRun.get(run);
+    return lid ? `{@${lid}}` : `Ø${run.diameter}`;
+  };
 
-  for (const n of network.nodes) {
-    if (n.kind !== 'collecteur' || n.water === 'c') continue;
-    const ways = Math.max(2, Math.min(8, Math.round(n.ways || 4)));
-    for (let w = 0; w <= ways; w++) {
-      const r = runsByFromPort.get(`${n.id}:${w}`);
-      if (!r || !r.toNodeId) continue;
-      const target = nodeById.get(r.toNodeId);
-      if (target && target.kind === 'raccord' && target.terminalType === 'chauffe_eau') {
-        const hotRun = runsByFromPort.get(`${target.id}:0`);
-        const hotTarget = hotRun?.toNodeId ? nodeById.get(hotRun.toNodeId) : undefined;
-        if (hotRun && hotTarget && hotTarget.kind === 'collecteur' && hotTarget.water === 'c') {
-          pairedHotByColdColId.set(n.id, {
-            ceNode: target,
-            ceInRun: r,
-            hotRun,
-            hotColNode: hotTarget,
-          });
-          skipRunKeys.add(`${n.id}:${w}`);
-          break;
-        }
-      }
-    }
-  }
+  // Pure top-to-bottom "schéma unifilaire électrique" layout metrics (fixed grid — ignores 3D lengths, elbows & paths)
+  const LEAF_W = 152;
+  const EMPTY_WAY_W = 76;
+  const SIBLING_GAP = 24;
+  const RAIL_DROP_Y = 128; // Uniform vertical drop per tier (like rows in an electrical panel)
+  const TE_SIDE_W = 170;
 
-  // Recursive horizontal span estimation for clean non-overlapping bottom-up orthogonal trees
-  const LEAF_W = 165;
-  const COMB_W = 240;
-  const WAY_PITCH_X = 95;
-  const COMB_PITCH_Y = 50;
-  const LEVEL_RISE_Y = 175;
-  const HOT_BUS_GAP_Y = 55;
+  const estimateLabelW = (s: string) => Math.min(220, Math.max(70, s.length * 7.2));
 
-  const estimateSubtreeWidth = (nodeId: string, seen = new Set<string>()): number => {
+  const measureSlotWidth = (nodeId: string, seen = new Set<string>()): number => {
     if (seen.has(nodeId)) return LEAF_W;
-    seen.add(nodeId);
+    const nextSeen = new Set(seen);
+    nextSeen.add(nodeId);
     const node = nodeById.get(nodeId);
     if (!node) return LEAF_W;
+
+    if (node.kind === 'compteur') {
+      const r0 = runsByFromPort.get(`${node.id}:0`);
+      const childW = r0?.toNodeId ? measureSlotWidth(r0.toNodeId, nextSeen) : LEAF_W;
+      return Math.max(LEAF_W, childW);
+    }
 
     if (node.kind === 'raccord') {
       if (node.terminalType === 'chauffe_eau') {
         const hr = runsByFromPort.get(`${node.id}:0`);
-        return hr?.toNodeId ? Math.max(LEAF_W + 40, estimateSubtreeWidth(hr.toNodeId, seen)) : LEAF_W;
+        const downW = hr?.toNodeId ? measureSlotWidth(hr.toNodeId, nextSeen) : LEAF_W;
+        return Math.max(LEAF_W + 24, downW);
       }
-      return LEAF_W;
-    }
-
-    if (node.kind === 'collecteur') {
-      if (isTerminalCombCollector(node)) return COMB_W;
-      const ways = Math.max(2, Math.min(8, Math.round(node.ways || 4)));
-      const childRuns = getChildRuns(node).filter(
-        (cr) => !skipRunKeys.has(`${node.id}:${cr.portIndex}`)
-      );
-      if (childRuns.length === 0) return Math.max(COMB_W, (ways + 1) * WAY_PITCH_X);
-      const sumW = childRuns.reduce((acc, cr) => {
-        if (!cr.run.toNodeId) return acc + 70;
-        return acc + estimateSubtreeWidth(cr.run.toNodeId, seen) + 30;
-      }, 0);
-      return Math.max((ways + 1) * WAY_PITCH_X, sumW);
+      const lblW = estimateLabelW(shortFixtureLabel(node));
+      return Math.max(LEAF_W, lblW + 18);
     }
 
     if (node.kind === 'te') {
-      const cr = getChildRuns(node);
-      if (cr.length === 0) return LEAF_W;
-      const sumW = cr.reduce(
-        (acc, c) => acc + (c.run.toNodeId ? estimateSubtreeWidth(c.run.toNodeId, seen) : LEAF_W) + 25,
-        0
-      );
-      return Math.max(LEAF_W, sumW);
+      const r0 = runsByFromPort.get(`${node.id}:0`);
+      const r1 = runsByFromPort.get(`${node.id}:1`);
+      const straightW = r0?.toNodeId ? measureSlotWidth(r0.toNodeId, nextSeen) : LEAF_W * 0.7;
+      const sideW = r1?.toNodeId ? measureSlotWidth(r1.toNodeId, nextSeen) : TE_SIDE_W;
+      return straightW + SIBLING_GAP + sideW;
     }
 
-    const r0 = runsByFromPort.get(`${node.id}:0`);
-    return r0?.toNodeId ? estimateSubtreeWidth(r0.toNodeId, seen) : LEAF_W;
-  };
-
-  // Draw a terminal fixture stub + optional parallel indicator for dual-water fixtures
-  const drawFixtureLeaf = (
-    node: BuilderNode,
-    run: SimplifiedRun,
-    fromX: number,
-    fromY: number,
-    endX: number,
-    endY: number,
-    side: 'right' | 'left' | 'up',
-    isDualCompanion = false
-  ) => {
-    const lid = lineIdByRun.get(run);
-    const midY = side === 'up' ? endY + 25 : endY;
-    const pts: [number, number][] =
-      side === 'up'
-        ? [
-            [fromX, fromY],
-            [endX, fromY],
-            [endX, endY],
-          ]
-        : [
-            [fromX, fromY],
-            [fromX, midY],
-            [endX, midY],
-          ];
-    pushPipe(run.water, pts, lid);
-
-    // Inline valves on the collapsed run
-    if (run.valveIds.length > 0) {
-      pushValve((fromX + endX) / 2, side === 'up' ? fromY : midY);
-    }
-
-    if (isDualCompanion) {
-      return;
-    }
-
-    const isDual = isDualWaterFixture(node.terminalType);
-    if (isDual) {
-      const otherColor: 'f' | 'c' = node.water === 'f' ? 'c' : 'f';
-      const stubOff = side === 'up' ? 14 : -12;
-      if (side === 'up') {
-        pushPipe(otherColor, [
-          [endX + stubOff, endY + 42],
-          [endX + stubOff, endY],
-        ]);
-      } else {
-        const startStubX = side === 'right' ? endX - 42 : endX + 42;
-        pushPipe(otherColor, [
-          [startStubX, endY + stubOff],
-          [endX, endY + stubOff],
-        ]);
-      }
-    }
-
-    registerRaccordOutlet(node, endX, endY);
-    const lbl = `${shortFixtureLabel(node)} ${shortLineToken(run)}`;
-    if (side === 'left') {
-      const approxW = Math.min(200, Math.max(75, lbl.length * 7.2));
-      pushText(endX - approxW - 8, endY + 5, lbl, 0);
-    } else if (side === 'up') {
-      pushText(endX - 40, endY - 12, lbl, 0);
-    } else {
-      pushText(endX + 14, endY + 5, lbl, 0);
-    }
-  };
-
-  // Draw a compact vertical comb collector (like WC/LM, Éviers/L-V, SDB Bain, SDB Douche in the croquis)
-  const drawVerticalCombCollector = (
-    colNode: BuilderNode,
-    anchorX: number,
-    bottomY: number,
-    incomingRun: SimplifiedRun | null,
-    side: 'right' | 'left' = 'right'
-  ): { topY: number; barX: number } => {
-    const colId = `b3d-c-${colNode.id}`;
-    const ways = Math.max(2, Math.min(8, Math.round(colNode.ways || 4)));
-    const barHeight = Math.max(1, ways - 1) * COMB_PITCH_Y;
-    const topY = bottomY - barHeight;
-    const barX = anchorX;
-    const stubDir = side === 'right' ? 1 : -1;
-    const stubLen = 62;
-
-    // Vertical manifold spine
-    pushPipe(colNode.water, [
-      [barX, bottomY + 12],
-      [barX, topY - 10],
-    ]);
-
-    // Ways 0..ways-1 evenly spaced from top to bottom
-    for (let w = 0; w < ways; w++) {
-      const wy = topY + w * COMB_PITCH_Y;
-      if (colNode.integratedValves !== false) {
-        pushValve(barX, wy, colId);
-      }
-      const run = runsByFromPort.get(`${colNode.id}:${w}`);
-      if (!run) continue;
-
-      const endX = barX + stubDir * stubLen;
-      const lid = lineIdByRun.get(run);
-      if (run.toNodeId) {
-        const target = nodeById.get(run.toNodeId);
-        if (target && target.kind === 'raccord') {
-          drawFixtureLeaf(target, run, barX, wy, endX, wy, side);
-          continue;
+    if (node.kind === 'collecteur') {
+      const ways = Math.max(2, Math.min(8, Math.round(node.ways || 4)));
+      let total = 0;
+      for (let w = 0; w < ways; w++) {
+        const r = runsByFromPort.get(`${node.id}:${w}`);
+        if (!r) {
+          total += EMPTY_WAY_W;
+        } else if (r.toNodeId) {
+          total += measureSlotWidth(r.toNodeId, nextSeen);
+        } else {
+          total += LEAF_W * 0.72;
         }
+        if (w < ways - 1) total += SIBLING_GAP;
       }
-      // Open stub / auto-routed dual-water tube
-      pushPipe(run.water, [
-        [barX, wy],
-        [endX, wy],
-      ], lid);
-      if (run.connectsToFixture) {
-        const fx = nodeById.get(run.connectsToFixture.nodeId);
-        pushText(
-          side === 'right' ? endX + 12 : endX - 110,
-          wy + 5,
-          `${fx ? shortFixtureLabel(fx) : 'Racc.'} ${shortLineToken(run)}`,
-          0
-        );
-      } else {
-        pushText(
-          side === 'right' ? endX + 12 : endX - 100,
-          wy + 5,
-          shortLineToken(run),
-          0
-        );
+      // Include optional far-end axial continuation (port === ways)
+      const farRun = runsByFromPort.get(`${node.id}:${ways}`);
+      if (farRun) {
+        total += SIBLING_GAP + (farRun.toNodeId ? measureSlotWidth(farRun.toNodeId, nextSeen) : EMPTY_WAY_W);
       }
+      return Math.max(ways * EMPTY_WAY_W, total);
     }
 
-    // Optional far-end axial continuation (port === ways)
-    const farRun = runsByFromPort.get(`${colNode.id}:${ways}`);
-    if (farRun) {
-      const lid = lineIdByRun.get(farRun);
-      const endY = topY - 50;
-      pushPipe(farRun.water, [
-        [barX, topY - 10],
-        [barX, endY],
-      ], lid);
-      if (farRun.toNodeId) {
-        const farTarget = nodeById.get(farRun.toNodeId);
-        if (farTarget && farTarget.kind === 'raccord') {
-          registerRaccordOutlet(farTarget, barX, endY);
-          pushText(barX + 12, endY + 4, `${shortFixtureLabel(farTarget)} ${shortLineToken(farRun)}`, 0);
-        }
-      } else {
-        pushText(barX + 12, endY + 4, shortLineToken(farRun), 0);
-      }
-    }
-
-    // Vertical manifold label beside bar (just like "Coll. 3 voies" in the croquis)
-    const lblX = side === 'right' ? barX - 20 : barX + 26;
-    pushText(lblX, bottomY - 4, `Coll. {#${colId}} voies`, -90);
-
-    // Label incoming line if any
-    if (incomingRun) {
-      const inMid = incomingRun.label.length > 0 ? shortLineToken(incomingRun) : '';
-      if (inMid && incomingRun.totalMeters > 0) {
-        pushText(barX + (side === 'right' ? 10 : -16), bottomY + 60, inMid, -90);
-      }
-    }
-
-    return { topY, barX };
+    return LEAF_W;
   };
 
-  // Recursive orthogonal upward tree drawer
   const drawnNodeIds = new Set<string>();
 
-  const drawSubtree = (
+  /**
+   * Draws any node centered within horizontal band [centerX - slotW/2, centerX + slotW/2]
+   * starting at vertical level `topY`. Every connection is a strictly straight single-line drop.
+   */
+  const drawUnifilaire = (
     node: BuilderNode,
-    anchorX: number,
-    baseY: number,
+    centerX: number,
+    topY: number,
     incomingRun: SimplifiedRun | null,
-    isRootLevel = false,
-    preferredCombSide: 'right' | 'left' = 'right'
+    leafStaggerIndex = 0
   ): void => {
     if (drawnNodeIds.has(node.id)) return;
     drawnNodeIds.add(node.id);
 
     if (node.kind === 'compteur') {
-      // Entry source laid horizontally on the right feeding into the first downstream node (matching croquis)
       const r0 = runsByFromPort.get(`${node.id}:0`);
       const nextNode = r0?.toNodeId ? nodeById.get(r0.toNodeId) : undefined;
-      if (nextNode && nextNode.kind === 'collecteur') {
-        const ways = Math.max(2, Math.min(8, Math.round(nextNode.ways || 4)));
-        const barW = Math.max(2, ways - 1) * WAY_PITCH_X + 70;
-        const barLeft = anchorX - barW / 2;
-        const barRight = barLeft + barW;
-        const meterX = barRight + 135;
-        const meterY = baseY;
-        const lid = r0 ? lineIdByRun.get(r0) : undefined;
+      registerCompteurOutlet(node, centerX, topY);
+      const title = node.label || 'Compteur';
+      pushText(centerX - estimateLabelW(title) / 2, topY - 18, title, 0);
 
-        // Horizontal entry stub from Compteur on the right to the main collector right end
-        pushPipe(node.water, [
-          [meterX, meterY],
-          [barRight, meterY],
-        ], lid);
-        pushValve(barRight + 30, meterY);
-        registerCompteurOutlet(node, meterX, meterY);
-        pushText(meterX + 14, meterY + 5, node.label || 'Compteur', 0);
-        if (r0 && r0.totalMeters > 0) {
-          pushText(barRight + 44, meterY - 12, shortLineToken(r0), 0);
-        }
-        drawSubtree(nextNode, anchorX, baseY, r0 || null, true);
-        return;
-      }
-
-      // General root meter (no immediate collector)
-      const meterX = anchorX;
-      const meterY = baseY;
-      registerCompteurOutlet(node, meterX, meterY);
-      pushText(meterX - 20, meterY + 30, node.label || 'Compteur', 0);
       if (r0) {
         const lid = lineIdByRun.get(r0);
-        const targetX = nextNode ? meterX + 190 : meterX + 160;
+        const dropY = topY + RAIL_DROP_Y;
         pushPipe(node.water, [
-          [meterX, meterY],
-          [targetX, meterY],
+          [centerX, topY],
+          [centerX, dropY],
         ], lid);
-        pushValve(meterX + 55, meterY);
-        if (r0.totalMeters > 0) {
-          pushText(meterX + 75, meterY - 12, shortLineToken(r0), 0);
-        }
+        pushValve(centerX, topY + 38);
+        pushText(centerX + 14, topY + 78, unifilaireDiaToken(r0), 0);
         if (nextNode) {
-          drawSubtree(nextNode, targetX, meterY, r0, true);
+          drawUnifilaire(nextNode, centerX, dropY, r0, 0);
         }
       }
       return;
@@ -3069,37 +2844,42 @@ export function projectBuilderToSchema(
 
     if (node.kind === 'raccord') {
       if (node.terminalType === 'chauffe_eau') {
-        const ceX = anchorX;
-        const ceY = baseY - 10;
-        registerRaccordOutlet(node, ceX, ceY);
-        pushText(ceX - 15, ceY - 14, node.label || 'Ch. E', 0);
+        // Inline boiler symbol on a straight vertical line: EF enters top (blue), EC exits bottom (red)
+        registerRaccordOutlet(node, centerX, topY);
+        const label = node.label || 'Chauffe-eau';
+        pushText(centerX + 18, topY + 5, label, 0);
         const hotRun = runsByFromPort.get(`${node.id}:0`);
         if (hotRun) {
           const lid = lineIdByRun.get(hotRun);
           const hotTarget = hotRun.toNodeId ? nodeById.get(hotRun.toNodeId) : undefined;
-          const nextY = baseY - LEVEL_RISE_Y;
+          const nextY = topY + RAIL_DROP_Y;
           pushPipe('c', [
-            [ceX + 15, ceY],
-            [ceX + 15, nextY],
+            [centerX, topY],
+            [centerX, nextY],
           ], lid);
-          if (hotRun.totalMeters > 0) {
-            pushText(ceX + 28, (ceY + nextY) / 2, shortLineToken(hotRun), -90);
-          }
+          pushText(centerX + 14, topY + RAIL_DROP_Y * 0.56, unifilaireDiaToken(hotRun), 0);
           if (hotTarget) {
-            drawSubtree(hotTarget, ceX + 15, nextY, hotRun, false);
+            drawUnifilaire(hotTarget, centerX, nextY, hotRun, 0);
           }
         }
         return;
       }
 
-      // Simple terminal leaf drawn directly above
+      // Terminal appliance: clean centered label directly below the vertical single-line end
+      const isDual = isDualWaterFixture(node.terminalType);
+      if (isDual) {
+        const otherCol: 'f' | 'c' = node.water === 'f' ? 'c' : 'f';
+        pushPipe(otherCol, [
+          [centerX + 14, topY - 36],
+          [centerX + 14, topY],
+        ]);
+      }
+      registerRaccordOutlet(node, centerX, topY);
+      const lbl = `${shortFixtureLabel(node)}${isDual ? ' (1C+1F)' : ''}`;
+      const staggerY = (leafStaggerIndex % 2) * 20;
+      pushText(centerX - estimateLabelW(lbl) / 2 + 6, topY + 26 + staggerY, lbl, 0);
       if (incomingRun) {
-        registerRaccordOutlet(node, anchorX, baseY);
-        const lbl = `${shortFixtureLabel(node)} ${shortLineToken(incomingRun)}`;
-        pushText(anchorX + 14, baseY + 5, lbl, 0);
-      } else {
-        registerRaccordOutlet(node, anchorX, baseY);
-        pushText(anchorX + 14, baseY + 5, shortFixtureLabel(node), 0);
+        // Diameter is already drawn cleanly on the incoming vertical drop line
       }
       return;
     }
@@ -3107,39 +2887,47 @@ export function projectBuilderToSchema(
     if (node.kind === 'te') {
       const r0 = runsByFromPort.get(`${node.id}:0`);
       const r1 = runsByFromPort.get(`${node.id}:1`);
-      const jx = anchorX;
-      const jy = baseY;
-      // Straight continuation goes UP
+      const straightW = r0?.toNodeId ? measureSlotWidth(r0.toNodeId) : LEAF_W * 0.7;
+      const sideW = r1?.toNodeId ? measureSlotWidth(r1.toNodeId) : TE_SIDE_W;
+      const totalW = straightW + SIBLING_GAP + sideW;
+      const leftX = centerX - totalW / 2;
+      const trunkX = leftX + straightW / 2;
+      const branchX = leftX + straightW + SIBLING_GAP + sideW / 2;
+      const nextY = topY + RAIL_DROP_Y;
+
+      // Short horizontal connector if incoming center differs from trunkX
+      if (Math.abs(trunkX - centerX) > 2) {
+        pushPipe(node.water, [
+          [centerX, topY],
+          [trunkX, topY],
+        ]);
+      }
+
+      // Straight continuation downward
       if (r0) {
         const lid0 = lineIdByRun.get(r0);
-        const upY = jy - LEVEL_RISE_Y;
         pushPipe(r0.water, [
-          [jx, jy],
-          [jx, upY],
+          [trunkX, topY],
+          [trunkX, nextY],
         ], lid0);
-        if (r0.valveIds.length > 0) pushValve(jx, jy - 35);
-        if (r0.totalMeters > 0) pushText(jx - 12, jy - 65, shortLineToken(r0), -90);
+        if (r0.valveIds.length > 0) pushValve(trunkX, topY + 32);
+        pushText(trunkX + 12, topY + RAIL_DROP_Y * 0.55, unifilaireDiaToken(r0), 0);
         const t0 = r0.toNodeId ? nodeById.get(r0.toNodeId) : undefined;
-        if (t0) drawSubtree(t0, jx, upY, r0, false, 'right');
+        if (t0) drawUnifilaire(t0, trunkX, nextY, r0, 0);
       }
-      // Side branch goes RIGHT cleanly at 90°
+
+      // Single straight perpendicular right branch → straight drop
       if (r1) {
         const lid1 = lineIdByRun.get(r1);
-        const rightX = jx + 190;
         pushPipe(r1.water, [
-          [jx, jy],
-          [rightX, jy],
+          [trunkX, topY],
+          [branchX, topY],
+          [branchX, nextY],
         ], lid1);
-        if (r1.valveIds.length > 0) pushValve(jx + 35, jy);
-        if (r1.totalMeters > 0) pushText(jx + 60, jy - 10, shortLineToken(r1), 0);
+        if (r1.valveIds.length > 0) pushValve(branchX, topY + 32);
+        pushText(branchX + 12, topY + RAIL_DROP_Y * 0.55, unifilaireDiaToken(r1), 0);
         const t1 = r1.toNodeId ? nodeById.get(r1.toNodeId) : undefined;
-        if (t1) {
-          if (t1.kind === 'raccord' && t1.terminalType !== 'chauffe_eau') {
-            drawFixtureLeaf(t1, r1, jx, jy, rightX, jy, 'right');
-          } else {
-            drawSubtree(t1, rightX, jy, r1, false, 'right');
-          }
-        }
+        if (t1) drawUnifilaire(t1, branchX, nextY, r1, 1);
       }
       return;
     }
@@ -3147,217 +2935,112 @@ export function projectBuilderToSchema(
     if (node.kind === 'collecteur') {
       const colId = `b3d-c-${node.id}`;
       const ways = Math.max(2, Math.min(8, Math.round(node.ways || 4)));
-      const useComb = !isRootLevel && !pairedHotByColdColId.has(node.id) && isTerminalCombCollector(node);
 
-      if (useComb) {
-        drawVerticalCombCollector(node, anchorX, baseY, incomingRun, preferredCombSide);
-        return;
+      // Compute exact non-overlapping horizontal slot centers for every way 0..ways-1 (+ optional axial continuation)
+      interface WaySlot {
+        portIndex: number;
+        width: number;
+        cx: number;
+        run: SimplifiedRun | null;
+      }
+      const slots: WaySlot[] = [];
+      for (let w = 0; w < ways; w++) {
+        const run = runsByFromPort.get(`${node.id}:${w}`) || null;
+        const width = !run
+          ? EMPTY_WAY_W
+          : run.toNodeId
+          ? measureSlotWidth(run.toNodeId)
+          : LEAF_W * 0.72;
+        slots.push({ portIndex: w, width, cx: 0, run });
+      }
+      const farRun = runsByFromPort.get(`${node.id}:${ways}`) || null;
+      if (farRun) {
+        slots.push({
+          portIndex: ways,
+          width: farRun.toNodeId ? measureSlotWidth(farRun.toNodeId) : EMPTY_WAY_W,
+          cx: 0,
+          run: farRun,
+        });
       }
 
-      // Horizontal distribution bus bar (just like the main bottom collector and top étage bar in the croquis!)
-      const pairedHot = pairedHotByColdColId.get(node.id);
-      const activeChildren = getChildRuns(node).filter(
-        (cr) => !skipRunKeys.has(`${node.id}:${cr.portIndex}`)
-      );
+      const totalSlotsW =
+        slots.reduce((acc, s) => acc + s.width, 0) + Math.max(0, slots.length - 1) * SIBLING_GAP;
+      let cursor = centerX - totalSlotsW / 2;
+      slots.forEach((s) => {
+        s.cx = cursor + s.width / 2;
+        cursor += s.width + SIBLING_GAP;
+      });
 
-      // Compute clean horizontal positions for each way 0..ways-1
-      const wayWidth = activeChildren.reduce((acc, cr) => {
-        if (!cr.run.toNodeId) return acc + 85;
-        return acc + Math.max(150, estimateSubtreeWidth(cr.run.toNodeId));
-      }, 0);
-      const barSpan = Math.max((ways - 1) * WAY_PITCH_X, Math.min(880, wayWidth > 0 ? wayWidth : (ways - 1) * WAY_PITCH_X));
-      const barLeft = anchorX - barSpan / 2;
-      const barRight = barLeft + barSpan;
-      const barY = baseY;
+      const railLeft = slots[0].cx - 24;
+      const railRight = slots[slots.length - 1].cx + 24;
 
+      // Crisp horizontal distribution rail (just like an electrical panel busbar)
       pushPipe(node.water, [
-        [barLeft - 30, barY],
-        [barRight + 30, barY],
+        [railLeft, topY],
+        [railRight, topY],
       ]);
 
-      // Integrated valve positions evenly spaced along the bar
-      const valveXs: number[] = [];
-      for (let w = 0; w < ways; w++) {
-        const vx = ways === 1 ? anchorX : barLeft + (w * barSpan) / (ways - 1);
-        valveXs.push(vx);
-        if (node.integratedValves !== false) {
-          pushValve(vx, barY, colId);
-        }
+      // Rail label placed cleanly above-left of the incoming feeder line (or far right if feeder enters near left)
+      const colTitle = shortCollectorTitle(node, colId);
+      const feederInMid = centerX > railLeft + 60 && centerX < railRight - 60;
+      if (feederInMid) {
+        pushText(railLeft, topY - 14, colTitle, 0);
+      } else {
+        pushText(railRight + 16, topY + 5, colTitle, 0);
       }
 
-      // Manifold title cleanly below bar (matches "Collecteur 5 voies" in the croquis)
-      const colRawLbl = (node.label || 'Collecteur').trim();
-      const colTitle = /\bvoies?\b/i.test(colRawLbl)
-        ? colRawLbl.replace(/\b\d+\s*voies?\b/i, `{#${colId}} voies`)
-        : `${colRawLbl} ({#${colId}} voies)`;
-      pushText(barLeft + 10, barY + 34, colTitle, 0);
-
-      // If this main cold collector has a paired chauffe-eau + hot collector bar:
-      // draw the RED hot bus bar parallel slightly ABOVE the cold bar, and put Ch. E on the LEFT (exact croquis pattern!)
-      let riserBaseY = barY - LEVEL_RISE_Y;
-      if (pairedHot) {
-        const { ceNode, ceInRun, hotRun, hotColNode } = pairedHot;
-        const hotColId = `b3d-c-${hotColNode.id}`;
-        const hotWays = Math.max(2, Math.min(8, Math.round(hotColNode.ways || 3)));
-        const hotBarY = barY - HOT_BUS_GAP_Y;
-        const hotBarLeft = barLeft + 35;
-        const hotBarRight = Math.min(barRight - 20, hotBarLeft + Math.max(180, (hotWays - 1) * WAY_PITCH_X + 30));
-        const hotBarSpan = Math.max(80, hotBarRight - hotBarLeft);
-        const ceX = barLeft - 185;
-        const ceColdY = barY - 110;
-        const ceHotY = ceColdY - 22;
-
-        // Cold feed from main collector left end → left & up to Ch. E
-        const ceWayIdx = getChildRuns(node).find((c) => c.run === ceInRun)?.portIndex ?? 0;
-        const ceValveX = valveXs[Math.min(ceWayIdx, valveXs.length - 1)] ?? barLeft;
-        const ceInLid = lineIdByRun.get(ceInRun);
-        pushPipe('f', [
-          [ceValveX, barY],
-          [ceValveX, ceColdY],
-          [ceX, ceColdY],
-        ], ceInLid);
-        if (ceInRun.totalMeters > 0) {
-          pushText((ceValveX + ceX) / 2 - 20, ceColdY + 18, shortLineToken(ceInRun), 0);
+      // Draw each way strictly straight downward from its valve on the horizontal rail
+      let leafIdx = 0;
+      slots.forEach((s) => {
+        const vx = s.cx;
+        const isFarAxial = s.portIndex === ways;
+        if (!isFarAxial && node.integratedValves !== false) {
+          pushValve(vx, topY, colId);
         }
 
-        // Chauffe-eau marker + label (exact left-side placement like "Ch. E" in the croquis!)
-        registerRaccordOutlet(ceNode, ceX, ceColdY);
-        pushText(ceX - 115, ceColdY + 5, ceNode.label || 'Ch. E', 0);
-
-        // Hot departure: red line leaves Ch. E horizontally RIGHT then drops straight into red hot bus bar!
-        const hotLid = lineIdByRun.get(hotRun);
-        pushPipe('c', [
-          [ceX, ceHotY],
-          [hotBarLeft - 45, ceHotY],
-          [hotBarLeft - 45, hotBarY],
-          [hotBarRight + 20, hotBarY],
-        ], hotLid);
-        pushValve(hotBarLeft - 45, hotBarY);
-        if (hotRun.totalMeters > 0) {
-          pushText((ceX + hotBarLeft - 45) / 2 - 16, ceHotY - 10, shortLineToken(hotRun), 0);
-        }
-
-        // Hot collector valves + label
-        drawnNodeIds.add(ceNode.id);
-        drawnNodeIds.add(hotColNode.id);
-        for (let hw = 0; hw < hotWays; hw++) {
-          const hx = hotWays === 1 ? (hotBarLeft + hotBarRight) / 2 : hotBarLeft + (hw * hotBarSpan) / (hotWays - 1);
-          if (hotColNode.integratedValves !== false) {
-            pushValve(hx, hotBarY, hotColId);
-          }
-          const hRun = runsByFromPort.get(`${hotColNode.id}:${hw}`);
-          if (hRun) {
-            const hLid = lineIdByRun.get(hRun);
-            const hTarget = hRun.toNodeId ? nodeById.get(hRun.toNodeId) : undefined;
-            const hTopY = hotBarY - 140;
-            if (hTarget && hTarget.kind === 'raccord') {
-              drawFixtureLeaf(hTarget, hRun, hx, hotBarY, hx + 45, hTopY, 'up');
-            } else if (hTarget) {
-              pushPipe('c', [
-                [hx, hotBarY],
-                [hx, hTopY - 40],
-              ], hLid);
-              drawSubtree(hTarget, hx, hTopY - 40, hRun, false, 'right');
-            } else {
-              pushPipe('c', [
-                [hx, hotBarY],
-                [hx, hotBarY - 65],
-              ], hLid);
-              if (hRun.totalMeters > 0) {
-                pushText(hx + 12, hotBarY - 26, shortLineToken(hRun), -90);
-              }
-            }
-          }
-        }
-        pushText(hotBarRight + 28, hotBarY + 5, `EC {#${hotColId}} voies`, 0);
-        riserBaseY = barY - LEVEL_RISE_Y - 50;
-      }
-
-      // Distribute child risers cleanly straight UP from their respective valves
-      const riserStep = activeChildren.length > 1 ? Math.max(130, Math.min(240, barSpan / Math.max(1, activeChildren.length - 1))) : 0;
-      const clusterLeft = anchorX - ((activeChildren.length - 1) * riserStep) / 2;
-
-      activeChildren.forEach((cr, idx) => {
-        const vx = cr.portIndex < ways ? valveXs[cr.portIndex] : barRight + 30;
-        const target = cr.run.toNodeId ? nodeById.get(cr.run.toNodeId) : undefined;
-        const lid = lineIdByRun.get(cr.run);
-        const destX = activeChildren.length === 1 ? vx : clusterLeft + idx * riserStep;
-        const branchSide: 'left' | 'right' = idx === 0 && activeChildren.length >= 2 ? 'left' : 'right';
-
-        if (!target) {
-          // Open tube stub / auto-routed dual-water run
-          const stubTopY = barY - 120;
-          pushPipe(cr.run.water, [
-            [vx, barY],
-            [vx, stubTopY],
-          ], lid);
-          if (cr.run.connectsToFixture) {
-            const fx = nodeById.get(cr.run.connectsToFixture.nodeId);
-            pushText(vx + 10, stubTopY - 8, `${fx ? shortFixtureLabel(fx) : 'Racc.'} ${shortLineToken(cr.run)}`, 0);
-          } else {
-            pushText(vx - 10, stubTopY + 55, shortLineToken(cr.run), -90);
-          }
+        const run = s.run;
+        if (!run) {
+          // Unused way: short clean tick below valve so the rail clearly shows all ways
+          pushPipe(node.water, [
+            [vx, topY],
+            [vx, topY + 26],
+          ]);
           return;
         }
 
-        // Stagger vertical height slightly for simple leaf branches so labels never collide
-        const isLeaf = target.kind === 'raccord' && target.terminalType !== 'chauffe_eau';
-        const destY = isLeaf
-          ? riserBaseY - (idx % 3) * 52
-          : riserBaseY - 40;
+        const lid = lineIdByRun.get(run);
+        const dropY = topY + RAIL_DROP_Y;
+        const target = run.toNodeId ? nodeById.get(run.toNodeId) : undefined;
+        pushPipe(run.water, [
+          [vx, topY],
+          [vx, dropY],
+        ], lid);
+        if (run.valveIds.length > 0) {
+          pushValve(vx, topY + 34);
+        }
+        // Diameter ONLY (unifilaire convention — no meters!)
+        pushText(vx + 10, topY + RAIL_DROP_Y * 0.56, unifilaireDiaToken(run), 0);
 
-        if (isLeaf) {
-          // Clean orthogonal L-riser straight up to horizontal stub pointing cleanly toward its label (croquis style!)
-          const stubX = vx + (branchSide === 'left' ? -68 : 68);
-          pushPipe(cr.run.water, [
-            [vx, barY],
-            [vx, destY],
-            [stubX, destY],
-          ], lid);
-          if (cr.run.valveIds.length > 0) pushValve(vx, (barY + destY) / 2);
-          if (cr.run.totalMeters > 0) {
-            const labelY = Math.min(barY - (barY - destY) * 0.62, destY + 75);
-            pushText(vx - 10, labelY, shortLineToken(cr.run), -90);
-          }
-          registerRaccordOutlet(target, stubX, destY);
-          const lbl = `${shortFixtureLabel(target)}${isDualWaterFixture(target.terminalType) ? ' (1C+1F)' : ''}`;
-          if (isDualWaterFixture(target.terminalType)) {
-            const otherCol: 'f' | 'c' = target.water === 'f' ? 'c' : 'f';
-            pushPipe(otherCol, [
-              [stubX, destY - 12],
-              [stubX + (branchSide === 'left' ? 40 : -40), destY - 12],
-            ]);
-          }
-          if (branchSide === 'left') {
-            const approxW = Math.min(180, Math.max(70, lbl.length * 7.2));
-            pushText(stubX - approxW - 8, destY + 5, lbl, 0);
-          } else {
-            pushText(stubX + 12, destY + 5, lbl, 0);
-          }
-        } else {
-          // Clean riser up to sub-collector or tee
-          pushPipe(cr.run.water, [
-            [vx, barY],
-            [vx, barY - 45],
-            [destX, barY - 45],
-            [destX, destY],
-          ], lid);
-          if (cr.run.valveIds.length > 0) pushValve(destX, (barY - 45 + destY) / 2);
-          if (cr.run.totalMeters > 0) {
-            pushText(destX - 10, (barY - 45 + destY) / 2 + 14, shortLineToken(cr.run), -90);
-          }
-          drawSubtree(target, destX, destY, cr.run, false, branchSide);
+        if (target) {
+          const isLeaf = target.kind === 'raccord' && target.terminalType !== 'chauffe_eau';
+          drawUnifilaire(target, vx, dropY, run, isLeaf ? leafIdx++ : 0);
+        } else if (run.connectsToFixture) {
+          const fx = nodeById.get(run.connectsToFixture.nodeId);
+          const lbl = fx ? `${shortFixtureLabel(fx)} (${run.water === 'c' ? 'EC' : 'EF'})` : 'Liaison';
+          const staggerY = (leafIdx++ % 2) * 20;
+          pushText(vx - estimateLabelW(lbl) / 2 + 6, dropY + 26 + staggerY, lbl, 0);
         }
       });
     }
   };
 
-  // Layout each independent root side by side cleanly
-  let cursorX = 580;
-  roots.forEach((root, idx) => {
-    const startX = idx === 0 ? cursorX : cursorX + 360;
-    drawSubtree(root, startX, 740, null, true, 'right');
-    cursorX = startX + estimateSubtreeWidth(root.id) * 0.65;
+  // Layout each independent root side by side cleanly (pure top-to-bottom unifilaire)
+  let rootCursorX = 120;
+  roots.forEach((root) => {
+    const rw = measureSlotWidth(root.id);
+    const rootCenterX = rootCursorX + rw / 2;
+    drawUnifilaire(root, rootCenterX, 195, null, 0);
+    rootCursorX += rw + 120;
   });
 
   // Normalize & fit drawn schematic elements cleanly into the 1400x980 sheet (leaving space for the top-left legend)
@@ -3378,12 +3061,7 @@ export function projectBuilderToSchema(
       expandBox(el.x, el.y);
     } else if (el.t === 't') {
       expandBox(el.x, el.y);
-      // Account roughly for horizontal/vertical text extent
-      if (el.r === -90) {
-        expandBox(el.x, el.y - Math.min(180, el.s.length * 6));
-      } else {
-        expandBox(el.x + Math.min(200, el.s.length * 6.8), el.y);
-      }
+      expandBox(el.x + Math.min(210, el.s.length * 7), el.y + 8);
     }
   }
   if (!Number.isFinite(minX)) {
@@ -3392,11 +3070,11 @@ export function projectBuilderToSchema(
 
   const contentW = Math.max(200, maxX - minX);
   const contentH = Math.max(200, maxY - minY);
-  const targetLeft = 100;
+  const targetLeft = 90;
   const targetTop = 145;
-  const usableW = 1200;
-  const usableH = 740;
-  const scale = Math.min(1.08, usableW / contentW, usableH / contentH);
+  const usableW = 1220;
+  const usableH = 760;
+  const scale = Math.min(1.06, usableW / contentW, usableH / contentH);
   const offX = targetLeft + (usableW - contentW * scale) / 2;
   const offY = targetTop + (usableH - contentH * scale) / 2;
 
@@ -3404,7 +3082,7 @@ export function projectBuilderToSchema(
   const ty = (y: number) => snap5(offY + (y - minY) * scale);
 
   const elements: SchemaElement[] = [
-    // Exact same clean top-left legend as the original croquis
+    // Exact same clean top-left legend
     { t: 'p', c: 'f', p: [[60, 40], [110, 40]] },
     { t: 't', x: 120, y: 45, s: 'Eau froide', r: 0 },
     { t: 'p', c: 'c', p: [[60, 70], [110, 70]] },
@@ -3415,7 +3093,7 @@ export function projectBuilderToSchema(
       t: 't',
       x: 300,
       y: 52,
-      s: `Schéma issu de Création 3D — ${network.name} (schéma de principe simplifié)`,
+      s: `Schéma unifilaire — ${network.name}`,
       r: 0,
     },
   ];
