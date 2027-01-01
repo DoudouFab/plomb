@@ -315,11 +315,11 @@ export function createStarterNetwork(): BuilderNetwork {
         parentId: null,
         parentPort: 0,
         kind: 'compteur',
-        label: 'Compteur d’eau (F 3/4")',
+        label: 'Compteur d’eau (M 3/4" 20×27)',
         water: 'f',
         diameter: '26',
         dir: '+x',
-        startType: 'compteur_f_20_27',
+        startType: 'compteur_m_20_27',
       },
       {
         id: 'n-t1',
@@ -539,7 +539,7 @@ export function createStarterNetwork(): BuilderNetwork {
 }
 
 export function createBlankNetwork(
-  startType: StartFixtureType = 'compteur_f_20_27',
+  startType: StartFixtureType = 'compteur_m_20_27',
   diameter: BuilderDiameter = '26',
   water: 'f' | 'c' = 'f'
 ): BuilderNetwork {
@@ -640,6 +640,23 @@ export function loadBuilderNetwork(): BuilderNetwork {
         );
       }
     }
+
+    // Migrate old starter meter from legacy F 3/4" default to Mâle 3/4" (20×27)
+    nodes = nodes.map((n) => {
+      if (
+        n.id === 'n-start' &&
+        n.kind === 'compteur' &&
+        n.startType === 'compteur_f_20_27' &&
+        n.label === 'Compteur d’eau (F 3/4")'
+      ) {
+        return {
+          ...n,
+          startType: 'compteur_m_20_27',
+          label: 'Compteur d’eau (M 3/4" 20×27)',
+        };
+      }
+      return n;
+    });
 
     return {
       name: typeof parsed.name === 'string' && parsed.name ? parsed.name : 'Réseau 3D',
@@ -1451,6 +1468,77 @@ export function getBreadcrumbPath(network: BuilderNetwork, nodeId: string): Buil
   return chain;
 }
 
+/**
+ * Groups 2 or more selected shutoff valves ('vanne') into a single manifold ('collecteur')
+ * with integrated shutoff valves, re-parenting each valve's downstream branch onto its own way.
+ */
+export function groupValvesIntoCollector(
+  network: BuilderNetwork,
+  valveIds: string[]
+): { nextNetwork: BuilderNetwork; collectorId: string; wayCount: number } | null {
+  const idSet = new Set(valveIds);
+  const selectedValves = network.nodes.filter((n) => idSet.has(n.id) && n.kind === 'vanne');
+  if (selectedValves.length < 2) return null;
+
+  const first = selectedValves[0];
+  const wayCount = Math.max(2, Math.min(8, selectedValves.length));
+  const colId = `b-col-${Date.now().toString(36)}`;
+  const removedIds = new Set(selectedValves.map((v) => v.id));
+  const valvePortById = new Map<string, number>();
+  selectedValves.forEach((v, idx) => {
+    valvePortById.set(v.id, Math.min(idx, wayCount - 1));
+  });
+
+  // Use the largest diameter among selected valves (min Ø20 for collector body if smaller)
+  const diaRank: Record<BuilderDiameter, number> = { '16': 16, '20': 20, '25': 25, '26': 26, '32': 32 };
+  let maxDia: BuilderDiameter = first.diameter;
+  for (const v of selectedValves) {
+    if (diaRank[v.diameter] > diaRank[maxDia]) maxDia = v.diameter;
+  }
+  if (diaRank[maxDia] < 20) maxDia = '20';
+
+  const collectorNode: BuilderNode = {
+    id: colId,
+    parentId: first.parentId,
+    parentPort: first.parentPort,
+    kind: 'collecteur',
+    label: `Collecteur ${wayCount} voies M/F (${first.water === 'c' ? 'chaud' : 'froid'})`,
+    water: first.water,
+    diameter: maxDia,
+    dir: first.dir,
+    outletDir: resolveCollectorOutletDir(first.dir),
+    collectorInletGender: 'femelle',
+    ways: wayCount,
+    integratedValves: true,
+    fittingMode: 'sertir',
+  };
+
+  // Re-parent downstream children of each removed valve onto its collector way
+  const remainingNodes = network.nodes
+    .filter((n) => !removedIds.has(n.id))
+    .map((n) => {
+      if (n.parentId && valvePortById.has(n.parentId)) {
+        return {
+          ...n,
+          parentId: colId,
+          parentPort: valvePortById.get(n.parentId)!,
+        };
+      }
+      return n;
+    });
+
+  // Insert the new collector right where the first valve used to sit
+  const insertAt = Math.max(0, network.nodes.findIndex((n) => n.id === first.id));
+  const nextNodes = [...remainingNodes];
+  nextNodes.splice(Math.min(insertAt, nextNodes.length), 0, collectorNode);
+
+  return {
+    nextNetwork: { ...network, nodes: nextNodes },
+    collectorId: colId,
+    wayCount,
+  };
+}
+
 export function normalizeCatalogDiameter(d: BuilderDiameter): Diameter {
   if (d === '25') return '26';
   return d;
@@ -1492,12 +1580,13 @@ export function computeBuilderBom(network: BuilderNetwork): BuilderBomSummary {
       elbowCount++;
       const isRed = Boolean(n.reducedTo && n.reducedTo !== n.diameter);
       const dim = isRed ? `${n.diameter}×${n.reducedTo}` : `${n.diameter}`;
+      const modeTxt = n.fittingMode === 'visser' ? 'à visser' : 'à sertir';
       add({
-        key: `coude-${dim}`,
+        key: `coude-${dim}-${n.fittingMode || 'sertir'}`,
         category: 'coude',
         label: isRed
-          ? `Coude 90° réduit à sertir Ø${dim}`
-          : `Coude 90° égal à sertir Ø${dim}`,
+          ? `Coude 90° réduit ${modeTxt} Ø${dim}`
+          : `Coude 90° égal ${modeTxt} Ø${dim}`,
         qty: 1,
         unit: 'pc',
         diameter: n.diameter,
@@ -1506,23 +1595,25 @@ export function computeBuilderBom(network: BuilderNetwork): BuilderBomSummary {
       teeCount++;
       const b = n.reducedTo || n.diameter;
       const dim = `${n.diameter}×${b}×${n.diameter}`;
+      const modeTxt = n.fittingMode === 'visser' ? 'à visser' : 'à sertir';
       add({
-        key: `te-${dim}`,
+        key: `te-${dim}-${n.fittingMode || 'sertir'}`,
         category: 'te',
         label:
           b !== n.diameter
-            ? `Té réduit à sertir Ø${dim}`
-            : `Té égal à sertir Ø${dim}`,
+            ? `Té réduit ${modeTxt} Ø${dim}`
+            : `Té égal ${modeTxt} Ø${dim}`,
         qty: 1,
         unit: 'pc',
         diameter: n.diameter,
       });
     } else if (n.kind === 'vanne') {
       valveCount++;
+      const modeTxt = n.fittingMode === 'visser' ? 'à visser' : 'à sertir';
       add({
-        key: `vanne-${n.diameter}-${n.water}`,
+        key: `vanne-${n.diameter}-${n.water}-${n.fittingMode || 'sertir'}`,
         category: 'vanne',
-        label: `Vanne d’arrêt 1/4 tour Ø${n.diameter}`,
+        label: `Vanne d’arrêt 1/4 tour ${modeTxt} Ø${n.diameter}`,
         qty: 1,
         unit: 'pc',
         diameter: n.diameter,
@@ -1532,17 +1623,18 @@ export function computeBuilderBom(network: BuilderNetwork): BuilderBomSummary {
       collectorCount++;
       const ways = n.ways || 4;
       const vTxt = n.integratedValves ? 'avec vannes intégrées' : 'sans vanne';
+      const modeTxt = n.fittingMode === 'visser' ? 'à visser' : 'à sertir';
       add({
-        key: `col-${ways}-${n.diameter}-${n.water}-${n.integratedValves ? 'v' : 'nv'}`,
+        key: `col-${ways}-${n.diameter}-${n.water}-${n.integratedValves ? 'v' : 'nv'}-${n.fittingMode || 'sertir'}`,
         category: 'collecteur',
-        label: `Collecteur ${ways} voies M/F (${n.water === 'c' ? 'chaud' : 'froid'}) Ø${n.diameter} ${vTxt}`,
+        label: `Collecteur ${ways} voies M/F (${n.water === 'c' ? 'chaud' : 'froid'}) Ø${n.diameter} ${vTxt} — ${modeTxt}`,
         qty: 1,
         unit: 'pc',
         diameter: n.diameter,
         water: n.water,
       });
     } else if (n.kind === 'compteur') {
-      const st = n.startType || 'compteur_f_20_27';
+      const st = n.startType || 'compteur_m_20_27';
       add({
         key: `start-${st}`,
         category: 'raccord',
@@ -1555,10 +1647,16 @@ export function computeBuilderBom(network: BuilderNetwork): BuilderBomSummary {
     } else if (n.kind === 'raccord') {
       terminalCount++;
       const tt = n.terminalType || 'raccord_f_15_21';
+      const threadLbl =
+        tt === 'chauffe_eau'
+          ? ' — Mâle 3/4" (20×27)'
+          : tt === 'raccord_f_20_27'
+          ? ' — 3/4" (20×27)'
+          : ' — 1/2" (15×21)';
       add({
         key: `end-${tt}-${n.diameter}`,
         category: 'raccord',
-        label: `Sortie : ${TERMINAL_FIXTURE_LABELS[tt]} (Ø${n.diameter})`,
+        label: `Sortie : ${TERMINAL_FIXTURE_LABELS[tt]}${threadLbl} (Ø${n.diameter} à sertir)`,
         qty: 1,
         unit: 'pc',
         diameter: n.diameter,
@@ -1672,7 +1770,24 @@ export function mergeBuilderIntoProjectState(
       }
     } else if (n.kind === 'compteur') {
       const normD = normalizeCatalogDiameter(n.diameter);
-      const is34 = n.startType === 'compteur_f_20_27';
+      const st = n.startType || 'compteur_m_20_27';
+      const isMale34 = st === 'compteur_m_20_27';
+      const isFem34 = st === 'compteur_f_20_27';
+      const presentType = isMale34 ? 'm_20_27' : isFem34 ? 'f_20_27' : 'f_26_34';
+      const adapterLabel = isMale34
+        ? `Raccord multicouche à sertir écrou tournant F Ø${normD} — 3/4" (20×27)`
+        : isFem34
+        ? `Raccord multicouche à sertir mâle Ø${normD} — 3/4" (20×27)`
+        : `Raccord multicouche à sertir mâle Ø${normD} — 1" (26×34)`;
+      const adapterCatalogId = isMale34
+        ? normD === '16'
+          ? 'rac-ecrou-16-2027'
+          : normD === '20'
+          ? 'rac-ecrou-20-2027'
+          : 'rac-ecrou-26-2027'
+        : isFem34
+        ? 'rac-male-26-2027'
+        : 'rac-male-26-2634';
       newOutlets.push({
         id: `b3d-o-${n.id}`,
         name: `3D — ${n.label}`,
@@ -1682,19 +1797,30 @@ export function mergeBuilderIntoProjectState(
         y: 60,
         diameter: normD,
         mounting: 'apparent',
-        presentType: is34 ? 'f_20_27' : 'f_26_34',
+        presentType,
         presentStatus: 'existant',
         presentQty: 1,
         adapterStatus: 'a_acheter',
-        adapterLabel: is34
-          ? `Raccord multicouche à sertir mâle Ø${normD} — 3/4" (20×27)`
-          : `Raccord multicouche à sertir mâle Ø${normD} — 1" (26×34)`,
+        adapterLabel,
         adapterQty: 1,
-        adapterCatalogId: is34 ? 'rac-male-26-2027' : 'rac-male-26-2634',
+        adapterCatalogId,
         configured: true,
       });
     } else if (n.kind === 'raccord') {
       const normD = normalizeCatalogDiameter(n.diameter);
+      const isCE = n.terminalType === 'chauffe_eau';
+      const is34 = isCE || n.terminalType === 'raccord_f_20_27';
+      const adapterCatalogId = isCE
+        ? normD === '16'
+          ? 'rac-ecrou-16-2027'
+          : normD === '26'
+          ? 'rac-ecrou-26-2027'
+          : 'rac-ecrou-20-2027'
+        : n.terminalType === 'applique_cloison'
+        ? 'rac-cloison-16-1521'
+        : normD === '20'
+        ? 'rac-ecrou-20-1521'
+        : 'rac-ecrou-16-1521';
       newOutlets.push({
         id: `b3d-o-${n.id}`,
         name: `3D — ${n.label}`,
@@ -1704,17 +1830,17 @@ export function mergeBuilderIntoProjectState(
         y: 60,
         diameter: normD,
         mounting: n.terminalType === 'applique_cloison' ? 'cloison_creuse' : 'apparent',
-        presentType: 'm_15_21',
+        presentType: is34 ? 'm_20_27' : 'm_15_21',
         presentStatus: 'fourni',
-        presentQty: 1,
+        presentQty: isCE ? 2 : 1,
         adapterStatus: 'a_acheter',
-        adapterLabel:
-          n.terminalType === 'applique_cloison'
-            ? `Kit applique cloison creuse multicouche Ø${normD} — 1/2" (15×21)`
-            : `Raccord multicouche à sertir écrou tournant Ø${normD} — 1/2" (15×21)`,
-        adapterQty: 1,
-        adapterCatalogId:
-          n.terminalType === 'applique_cloison' ? 'rac-cloison-16-1521' : 'rac-ecrou-16-1521',
+        adapterLabel: isCE
+          ? `Raccord multicouche à sertir écrou tournant F Ø${normD} — 3/4" (20×27)`
+          : n.terminalType === 'applique_cloison'
+          ? `Kit applique cloison creuse multicouche Ø${normD} — 1/2" (15×21)`
+          : `Raccord multicouche à sertir écrou tournant F Ø${normD} — 1/2" (15×21)`,
+        adapterQty: isCE ? 2 : 1,
+        adapterCatalogId,
         configured: true,
       });
     }
@@ -1946,7 +2072,24 @@ export function projectBuilderToSchema(
       });
     } else if (n.kind === 'compteur') {
       const normD = normalizeCatalogDiameter(n.diameter);
-      const is34 = n.startType === 'compteur_f_20_27';
+      const st = n.startType || 'compteur_m_20_27';
+      const isMale34 = st === 'compteur_m_20_27';
+      const isFem34 = st === 'compteur_f_20_27';
+      const presentType = isMale34 ? 'm_20_27' : isFem34 ? 'f_20_27' : 'f_26_34';
+      const adapterLabel = isMale34
+        ? `Raccord multicouche à sertir écrou tournant F Ø${normD} — 3/4" (20×27)`
+        : isFem34
+        ? `Raccord multicouche à sertir mâle Ø${normD} — 3/4" (20×27)`
+        : `Raccord multicouche à sertir mâle Ø${normD} — 1" (26×34)`;
+      const adapterCatalogId = isMale34
+        ? normD === '16'
+          ? 'rac-ecrou-16-2027'
+          : normD === '20'
+          ? 'rac-ecrou-20-2027'
+          : 'rac-ecrou-26-2027'
+        : isFem34
+        ? 'rac-male-26-2027'
+        : 'rac-male-26-2634';
       elements.push({ t: 'p', c: n.water, p: [p0, p1] });
       outlets.push({
         id: `b3d-o-${n.id}`,
@@ -1957,15 +2100,13 @@ export function projectBuilderToSchema(
         y: p0[1],
         diameter: normD,
         mounting: 'apparent',
-        presentType: is34 ? 'f_20_27' : 'f_26_34',
+        presentType,
         presentStatus: 'existant',
         presentQty: 1,
         adapterStatus: 'a_acheter',
-        adapterLabel: is34
-          ? `Raccord multicouche à sertir mâle Ø${normD} — 3/4" (20×27)`
-          : `Raccord multicouche à sertir mâle Ø${normD} — 1" (26×34)`,
+        adapterLabel,
         adapterQty: 1,
-        adapterCatalogId: is34 ? 'rac-male-26-2027' : 'rac-male-26-2634',
+        adapterCatalogId,
         configured: true,
       });
       elements.push({
@@ -1979,6 +2120,18 @@ export function projectBuilderToSchema(
       const normD = normalizeCatalogDiameter(n.diameter);
       const isCE = n.terminalType === 'chauffe_eau';
       const isDual = isDualWaterFixture(n.terminalType);
+      const is34 = isCE || n.terminalType === 'raccord_f_20_27';
+      const adapterCatalogId = isCE
+        ? normD === '16'
+          ? 'rac-ecrou-16-2027'
+          : normD === '26'
+          ? 'rac-ecrou-26-2027'
+          : 'rac-ecrou-20-2027'
+        : n.terminalType === 'applique_cloison'
+        ? 'rac-cloison-16-1521'
+        : normD === '20'
+        ? 'rac-ecrou-20-1521'
+        : 'rac-ecrou-16-1521';
       elements.push({ t: 'p', c: isCE ? 'f' : n.water, p: [p0, p1] });
       if (isCE && pl.ports[0]) {
         elements.push({ t: 'p', c: 'c', p: [p0, to2d(pl.ports[0].pos)] });
@@ -2000,17 +2153,17 @@ export function projectBuilderToSchema(
         y: p1[1],
         diameter: normD,
         mounting: n.terminalType === 'applique_cloison' ? 'cloison_creuse' : 'apparent',
-        presentType: 'm_15_21',
+        presentType: is34 ? 'm_20_27' : 'm_15_21',
         presentStatus: 'fourni',
         presentQty: isDual || isCE ? 2 : 1,
         adapterStatus: 'a_acheter',
-        adapterLabel:
-          n.terminalType === 'applique_cloison'
-            ? `Kit applique cloison creuse multicouche Ø${normD} — 1/2" (15×21)`
-            : `Raccord multicouche à sertir écrou tournant Ø${normD} — 1/2" (15×21)`,
+        adapterLabel: isCE
+          ? `Raccord multicouche à sertir écrou tournant F Ø${normD} — 3/4" (20×27)`
+          : n.terminalType === 'applique_cloison'
+          ? `Kit applique cloison creuse multicouche Ø${normD} — 1/2" (15×21)`
+          : `Raccord multicouche à sertir écrou tournant F Ø${normD} — 1/2" (15×21)`,
         adapterQty: isDual || isCE ? 2 : 1,
-        adapterCatalogId:
-          n.terminalType === 'applique_cloison' ? 'rac-cloison-16-1521' : 'rac-ecrou-16-1521',
+        adapterCatalogId,
         configured: true,
       });
       elements.push({

@@ -13,7 +13,10 @@ export type BuilderNodeKind =
   | 'collecteur'
   | 'raccord';
 
+export type FittingConnectionMode = 'sertir' | 'visser';
+
 export type StartFixtureType =
+  | 'compteur_m_20_27'
   | 'compteur_f_20_27'
   | 'compteur_f_26_34'
   | 'pehd_25'
@@ -79,6 +82,8 @@ export interface BuilderNode {
   wallSchell?: boolean;
   /** Set on the final node of an auto-routed run connecting to a dual-water fixture's waiting inlet */
   connectsToFixture?: FixtureConnectionRef;
+  /** Connection technology: press-fit ('sertir') by default on network fittings, threaded on appliances */
+  fittingMode?: FittingConnectionMode;
   /** Free note */
   note?: string;
 }
@@ -176,11 +181,12 @@ export const DIR_KEYS: DirKey[] = ['+x', '-x', '+y', '-y', '+z', '-z'];
 export const BUILDER_DIAMETERS: BuilderDiameter[] = ['16', '20', '25', '26', '32'];
 
 export const START_FIXTURE_LABELS: Record<StartFixtureType, string> = {
+  compteur_m_20_27: 'Compteur d’eau — Mâle 3/4" (20×27)',
   compteur_f_20_27: 'Compteur d’eau — Femelle 3/4" (20×27)',
   compteur_f_26_34: 'Compteur d’eau — Femelle 1" (26×34)',
   pehd_25: 'Arrivée principale PEHD Ø25',
   pehd_32: 'Arrivée principale PEHD Ø32',
-  chauffe_eau: 'Sortie chauffe-eau / ballon',
+  chauffe_eau: 'Sortie chauffe-eau / ballon — Mâle 3/4" (20×27)',
   attente_cuivre: 'Attente tube cuivre existant',
 };
 
