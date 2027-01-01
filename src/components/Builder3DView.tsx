@@ -47,6 +47,7 @@ import {
   getBreadcrumbPath,
   getDescendantIds,
   getRelativeDirOptions,
+  connectPipesToCollector,
   groupValvesIntoCollector,
   loadBuilderNetwork,
   nearestDirKey,
@@ -105,6 +106,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const [termType, setTermType] = useState<TerminalFixtureType>('wc');
   const [termLabel, setTermLabel] = useState<string>('');
   const [routeTargetKey, setRouteTargetKey] = useState<string>('');
+  const [targetCollectorId, setTargetCollectorId] = useState<string>('');
   const [routeNotice, setRouteNotice] = useState<string | null>(null);
   const [blankStart, setBlankStart] = useState<StartFixtureType>('compteur_m_20_27');
   const [blankDia, setBlankDia] = useState<BuilderDiameter>('26');
@@ -142,6 +144,14 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const selectedValves = useMemo(
     () => selectedNodes.filter((n) => n.kind === 'vanne'),
     [selectedNodes]
+  );
+  const selectedPipes = useMemo(
+    () => selectedNodes.filter((n) => n.kind === 'tube'),
+    [selectedNodes]
+  );
+  const collectorNodes = useMemo(
+    () => network.nodes.filter((n) => n.kind === 'collecteur'),
+    [network.nodes]
   );
 
   // Sync smart defaults when switching active port — keep the exact same tube (EF/EC, Ø, finish, direction) as upstream
@@ -836,6 +846,28 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     setRouteNotice(`${selectedValves.length} vannes regroupées en collecteur ${res.wayCount} voies`);
   };
 
+  const handleConnectPipesToCollector = () => {
+    if (selectedPipes.length < 2) return;
+    const res = connectPipesToCollector(
+      network,
+      selectedPipes.map((p) => p.id),
+      targetCollectorId || undefined
+    );
+    if (!res) {
+      setRouteNotice('Impossible de brancher ces conduites sur ce collecteur (cycle ou voies pleines)');
+      return;
+    }
+    commitNetwork(res.nextNetwork);
+    setSelectedNodeIds([res.collectorId]);
+    setEditingNode(true);
+    setTargetCollectorId('');
+    setRouteNotice(
+      res.createdNew
+        ? `${res.connectedCount} conduites branchées sur le nouveau collecteur ${res.wayCount} voies`
+        : `${res.connectedCount} conduites branchées sur le collecteur existant (${res.wayCount} voies)`
+    );
+  };
+
   const breadcrumb = useMemo(() => {
     if (activePort) return getBreadcrumbPath(network, activePort.nodeId);
     if (selectedNode) return getBreadcrumbPath(network, selectedNode.id);
@@ -1281,6 +1313,46 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                       <Layers className="w-3.5 h-3.5" />
                       Regrouper en collecteur ({selectedValves.length} voies)
                     </button>
+                  )}
+
+                  {selectedPipes.length >= 2 && (
+                    <div className="inline-flex items-center gap-1.5">
+                      {collectorNodes.length > 0 && (
+                        <select
+                          value={
+                            collectorNodes.some((c) => c.id === targetCollectorId)
+                              ? targetCollectorId
+                              : ''
+                          }
+                          onChange={(e) => setTargetCollectorId(e.target.value)}
+                          className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-800 max-w-[190px]"
+                          title="Choisir un collecteur existant ou en créer un nouveau"
+                        >
+                          <option value="">Nouveau collecteur</option>
+                          {collectorNodes.map((c) => {
+                            const ways = c.ways || 4;
+                            const usedCount = network.nodes.filter(
+                              (n) => n.parentId === c.id && n.parentPort < ways
+                            ).length;
+                            const freeCount = Math.max(0, ways - usedCount);
+                            return (
+                              <option key={c.id} value={c.id}>
+                                {c.label} ({freeCount} libre{freeCount > 1 ? 's' : ''})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleConnectPipesToCollector}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#174A86] hover:bg-[#123c6e] rounded-md cursor-pointer whitespace-nowrap transition-colors"
+                        title="Brancher les conduites sélectionnées sur les voies d’un collecteur"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        Brancher sur un collecteur
+                      </button>
+                    </div>
                   )}
 
                   <div className="ml-auto flex items-center gap-1.5">

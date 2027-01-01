@@ -1539,6 +1539,166 @@ export function groupValvesIntoCollector(
   };
 }
 
+/**
+ * Connects 2 or more selected pipes ('tube') onto either a newly created collector
+ * or an existing collector (automatically expanding its ways up to 8 if needed).
+ * Skips pipes that are descendants of another selected pipe or ancestors of the target collector.
+ */
+export function connectPipesToCollector(
+  network: BuilderNetwork,
+  pipeIds: string[],
+  existingCollectorId?: string
+): {
+  nextNetwork: BuilderNetwork;
+  collectorId: string;
+  connectedCount: number;
+  wayCount: number;
+  createdNew: boolean;
+} | null {
+  const idSet = new Set(pipeIds);
+  const byId = new Map<string, BuilderNode>();
+  network.nodes.forEach((n) => byId.set(n.id, n));
+
+  const rawPipes = network.nodes.filter((n) => idSet.has(n.id) && n.kind === 'tube');
+  if (rawPipes.length < 2) return null;
+
+  // Keep only topmost selected pipe of each independent branch to avoid cycles
+  const branchPipes = rawPipes.filter((p) => {
+    let cur = p.parentId ? byId.get(p.parentId) : undefined;
+    let guard = 0;
+    while (cur && guard < 120) {
+      if (idSet.has(cur.id)) return false;
+      cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+      guard++;
+    }
+    return true;
+  });
+
+  if (branchPipes.length === 0) return null;
+
+  const diaRank: Record<BuilderDiameter, number> = { '16': 16, '20': 20, '25': 25, '26': 26, '32': 32 };
+
+  // Case A: Connect to an existing collector
+  if (existingCollectorId) {
+    const colNode = byId.get(existingCollectorId);
+    if (!colNode || colNode.kind !== 'collecteur') return null;
+
+    // Prevent cycles: skip any pipe whose subtree contains the target collector
+    const safePipes = branchPipes.filter((p) => !getDescendantIds(network, p.id).has(colNode.id));
+    if (safePipes.length === 0) return null;
+
+    const usedPorts = new Set<number>();
+    network.nodes.forEach((n) => {
+      if (n.parentId === colNode.id && !safePipes.some((p) => p.id === n.id)) {
+        usedPorts.add(n.parentPort);
+      }
+    });
+
+    // Pick free outlet ports (0..7)
+    const freePorts: number[] = [];
+    for (let idx = 0; idx < 8 && freePorts.length < safePipes.length; idx++) {
+      if (!usedPorts.has(idx)) freePorts.push(idx);
+    }
+    if (freePorts.length === 0) return null;
+
+    const attachable = safePipes.slice(0, freePorts.length);
+    const highestPort = Math.max(...freePorts.slice(0, attachable.length));
+    const currentWays = Math.max(2, Math.min(8, Math.round(colNode.ways || 4)));
+    const nextWays = Math.max(currentWays, Math.min(8, highestPort + 1));
+
+    const layout = computeBuilderLayout(network);
+    const colPl = layout.byId.get(colNode.id);
+    const outletDir = resolveCollectorOutletDir(colPl?.inDir || colNode.dir, colNode.outletDir);
+
+    const assignPort = new Map<string, number>();
+    attachable.forEach((p, idx) => assignPort.set(p.id, freePorts[idx]));
+
+    const nextNodes = network.nodes.map((n) => {
+      if (n.id === colNode.id && nextWays !== currentWays) {
+        return {
+          ...n,
+          ways: nextWays,
+          label: `Collecteur ${nextWays} voies M/F (${n.water === 'c' ? 'chaud' : 'froid'})`,
+        };
+      }
+      if (assignPort.has(n.id)) {
+        return {
+          ...n,
+          parentId: colNode.id,
+          parentPort: assignPort.get(n.id)!,
+          water: colNode.water,
+          dir: outletDir,
+        };
+      }
+      return n;
+    });
+
+    return {
+      nextNetwork: { ...network, nodes: nextNodes },
+      collectorId: colNode.id,
+      connectedCount: attachable.length,
+      wayCount: nextWays,
+      createdNew: false,
+    };
+  }
+
+  // Case B: Create a new collector anchored at the first branch pipe's parent port
+  const first = branchPipes[0];
+  const wayCount = Math.max(2, Math.min(8, branchPipes.length));
+  const colId = `b-col-${Date.now().toString(36)}`;
+  const attachable = branchPipes.slice(0, wayCount);
+
+  let maxDia: BuilderDiameter = first.diameter;
+  for (const p of attachable) {
+    if (diaRank[p.diameter] > diaRank[maxDia]) maxDia = p.diameter;
+  }
+  if (diaRank[maxDia] < 20) maxDia = '20';
+
+  const outletDir = resolveCollectorOutletDir(first.dir);
+  const collectorNode: BuilderNode = {
+    id: colId,
+    parentId: first.parentId,
+    parentPort: first.parentPort,
+    kind: 'collecteur',
+    label: `Collecteur ${wayCount} voies M/F (${first.water === 'c' ? 'chaud' : 'froid'})`,
+    water: first.water,
+    diameter: maxDia,
+    dir: first.dir,
+    outletDir,
+    collectorInletGender: 'femelle',
+    ways: wayCount,
+    integratedValves: true,
+    fittingMode: 'sertir',
+  };
+
+  const assignPort = new Map<string, number>();
+  attachable.forEach((p, idx) => assignPort.set(p.id, idx));
+
+  const nextNodes = network.nodes.map((n) => {
+    if (assignPort.has(n.id)) {
+      return {
+        ...n,
+        parentId: colId,
+        parentPort: assignPort.get(n.id)!,
+        water: first.water,
+        dir: outletDir,
+      };
+    }
+    return n;
+  });
+
+  const insertAt = Math.max(0, nextNodes.findIndex((n) => n.id === first.id));
+  nextNodes.splice(insertAt, 0, collectorNode);
+
+  return {
+    nextNetwork: { ...network, nodes: nextNodes },
+    collectorId: colId,
+    connectedCount: attachable.length,
+    wayCount,
+    createdNew: true,
+  };
+}
+
 export function normalizeCatalogDiameter(d: BuilderDiameter): Diameter {
   if (d === '25') return '26';
   return d;
