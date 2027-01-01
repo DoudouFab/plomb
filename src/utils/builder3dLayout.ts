@@ -121,13 +121,181 @@ export function elbowOutVecFromAngle(inVec: Vec3Tuple, angleDeg: number): Vec3Tu
   });
 }
 
-export function angleFromDirKey(inVec: Vec3Tuple, targetDir: DirKey): number {
+export function angleFromOutVec(inVec: Vec3Tuple, targetVec: Vec3Tuple): number {
   const { up, right } = getElbowFrame(inVec);
-  const tv = DIR_VEC[targetDir];
+  const tv = normalizeVec(targetVec);
   const cy = dotVec(tv, up);
   const sx = dotVec(tv, right);
   if (Math.abs(cy) < 1e-4 && Math.abs(sx) < 1e-4) return 0;
   return normalizeAngleDeg((Math.atan2(sx, cy) * 180) / Math.PI);
+}
+
+export function angleFromDirKey(inVec: Vec3Tuple, targetDir: DirKey): number {
+  return angleFromOutVec(inVec, DIR_VEC[targetDir]);
+}
+
+export interface DtuBendLimits {
+  outerMm: number;
+  handMinMm: number;
+  toolMinMm: number;
+  handMinM: number;
+  toolMinM: number;
+}
+
+/**
+ * French DTU 60.11 / CSTB Avis Technique minimum bend radius rules for multilayer pipe (tube multicouche):
+ * - Manual bend (sans ressort / sans cintreuse): R_min = 5 × D_ext
+ * - With bending spring or mechanical bender (ressort à cintrer / cintreuse): R_min = 3.5 × D_ext
+ */
+export function getDtuBendLimits(diameter: BuilderDiameter): DtuBendLimits {
+  const outerMm = Number(diameter) || 16;
+  const handMinMm = Math.round(outerMm * 5);
+  const toolMinMm = Math.round(outerMm * 3.5);
+  return {
+    outerMm,
+    handMinMm,
+    toolMinMm,
+    handMinM: handMinMm / 1000,
+    toolMinM: toolMinMm / 1000,
+  };
+}
+
+export interface TubeCurveMetrics {
+  arcLengthM: number;
+  minRadiusM: number;
+  startTangent: Vec3Tuple;
+  endTangent: Vec3Tuple;
+  midPoint: Vec3Tuple;
+  dtuStatus: 'ok' | 'tool_required' | 'limit';
+}
+
+function quadBezierPoint(p0: Vec3Tuple, p1: Vec3Tuple, p2: Vec3Tuple, t: number): Vec3Tuple {
+  const u = 1 - t;
+  return {
+    x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+    y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y,
+    z: u * u * p0.z + 2 * u * t * p1.z + t * t * p2.z,
+  };
+}
+
+export function evaluateTubeCurve(
+  start: Vec3Tuple,
+  end: Vec3Tuple,
+  control: Vec3Tuple,
+  diameter: BuilderDiameter
+): TubeCurveMetrics {
+  const limits = getDtuBendLimits(diameter);
+  const samples = 28;
+  let arcLength = 0;
+  let prev = start;
+  let maxKappa = 0;
+
+  // Constant second derivative of Quadratic Bézier: B''(t) = 2(P2 - 2P1 + P0)
+  const ddx = 2 * (end.x - 2 * control.x + start.x);
+  const ddy = 2 * (end.y - 2 * control.y + start.y);
+  const ddz = 2 * (end.z - 2 * control.z + start.z);
+
+  for (let i = 1; i <= samples; i++) {
+    const t = i / samples;
+    const pt = quadBezierPoint(start, control, end, t);
+    arcLength += Math.hypot(pt.x - prev.x, pt.y - prev.y, pt.z - prev.z);
+    prev = pt;
+
+    // First derivative: B'(t) = 2(1-t)(P1-P0) + 2t(P2-P1)
+    const u = 1 - t;
+    const dx = 2 * u * (control.x - start.x) + 2 * t * (end.x - control.x);
+    const dy = 2 * u * (control.y - start.y) + 2 * t * (end.y - control.y);
+    const dz = 2 * u * (control.z - start.z) + 2 * t * (end.z - control.z);
+    const speedSq = dx * dx + dy * dy + dz * dz;
+    if (speedSq > 1e-8) {
+      const cx = dy * ddz - dz * ddy;
+      const cy = dz * ddx - dx * ddz;
+      const cz = dx * ddy - dy * ddx;
+      const crossMag = Math.hypot(cx, cy, cz);
+      const kappa = crossMag / Math.pow(speedSq, 1.5);
+      if (kappa > maxKappa) maxKappa = kappa;
+    }
+  }
+
+  const minRadiusM = maxKappa > 1e-4 ? 1 / maxKappa : Infinity;
+  const startRaw = {
+    x: control.x - start.x,
+    y: control.y - start.y,
+    z: control.z - start.z,
+  };
+  const endRaw = {
+    x: end.x - control.x,
+    y: end.y - control.y,
+    z: end.z - control.z,
+  };
+  const chord = { x: end.x - start.x, y: end.y - start.y, z: end.z - start.z };
+  const startTangent =
+    Math.hypot(startRaw.x, startRaw.y, startRaw.z) > 1e-5
+      ? normalizeVec(startRaw)
+      : normalizeVec(chord);
+  const endTangent =
+    Math.hypot(endRaw.x, endRaw.y, endRaw.z) > 1e-5
+      ? normalizeVec(endRaw)
+      : normalizeVec(chord);
+
+  let dtuStatus: 'ok' | 'tool_required' | 'limit' = 'ok';
+  if (minRadiusM < limits.toolMinM - 0.0005) dtuStatus = 'limit';
+  else if (minRadiusM < limits.handMinM) dtuStatus = 'tool_required';
+
+  return {
+    arcLengthM: Math.max(0.05, Math.round(arcLength * 100) / 100),
+    minRadiusM,
+    startTangent,
+    endTangent,
+    midPoint: quadBezierPoint(start, control, end, 0.5),
+    dtuStatus,
+  };
+}
+
+/**
+ * Clamps a requested Quadratic Bézier control point toward the straight chord midpoint
+ * so the bend radius NEVER drops below the strict DTU limit (3.5 × D with bending tool).
+ */
+export function clampControlToDtu(
+  start: Vec3Tuple,
+  end: Vec3Tuple,
+  rawControl: Vec3Tuple,
+  diameter: BuilderDiameter
+): { control: Vec3Tuple; clamped: boolean; metrics: TubeCurveMetrics } {
+  const rawMetrics = evaluateTubeCurve(start, end, rawControl, diameter);
+  if (rawMetrics.dtuStatus !== 'limit') {
+    return { control: rawControl, clamped: false, metrics: rawMetrics };
+  }
+
+  const mid: Vec3Tuple = {
+    x: (start.x + end.x) / 2,
+    y: (start.y + end.y) / 2,
+    z: (start.z + end.z) / 2,
+  };
+  let lo = 0;
+  let hi = 1;
+  let bestControl = mid;
+  for (let i = 0; i < 14; i++) {
+    const f = (lo + hi) / 2;
+    const cand: Vec3Tuple = {
+      x: mid.x + (rawControl.x - mid.x) * f,
+      y: mid.y + (rawControl.y - mid.y) * f,
+      z: mid.z + (rawControl.z - mid.z) * f,
+    };
+    const m = evaluateTubeCurve(start, end, cand, diameter);
+    if (m.dtuStatus === 'limit') {
+      hi = f;
+    } else {
+      lo = f;
+      bestControl = cand;
+    }
+  }
+  const metrics = evaluateTubeCurve(start, end, bestControl, diameter);
+  return {
+    control: bestControl,
+    clamped: true,
+    metrics: { ...metrics, dtuStatus: 'limit' },
+  };
 }
 
 export function formatElbowAngleShort(angleDeg: number, inVec?: Vec3Tuple): string {
@@ -736,7 +904,11 @@ export function computeBuilderLayout(network: BuilderNetwork): {
     const inVec = inVecParam ? normalizeVec(inVecParam) : DIR_VEC[inDir];
     let end: Vec3Tuple = start;
     let outDir: DirKey = node.dir || inDir;
-    let outVec: Vec3Tuple = DIR_VEC[outDir];
+    let outVec: Vec3Tuple = inVec;
+    let curveControl: Vec3Tuple | undefined;
+    let curveMinRadiusM: number | undefined;
+    let curveArcLengthM: number | undefined;
+    let curveDtuStatus: 'ok' | 'tool_required' | 'limit' | undefined;
     const ports: PortPlacement[] = [];
 
     if (node.kind === 'compteur') {
@@ -757,16 +929,61 @@ export function computeBuilderLayout(network: BuilderNetwork): {
       });
     } else if (node.kind === 'tube') {
       const len = Math.max(0.02, Math.min(40, Number(node.lengthM) || 1));
-      // Follow exact angled parent vector if parent was a rotated elbow and tube continues straight
-      const followAngled = Boolean(inVecParam) && node.dir === inDir;
-      if (followAngled) {
-        outVec = inVec;
+      const hasEndOffset =
+        Boolean(node.endOffset) &&
+        Math.hypot(node.endOffset!.x, node.endOffset!.y, node.endOffset!.z) > 0.05;
+      const hasBendOffset =
+        Boolean(node.bendOffset) &&
+        Math.hypot(node.bendOffset!.x, node.bendOffset!.y, node.bendOffset!.z) > 0.015;
+
+      if (hasEndOffset) {
+        end = {
+          x: start.x + node.endOffset!.x,
+          y: start.y + node.endOffset!.y,
+          z: start.z + node.endOffset!.z,
+        };
+      } else {
+        // Default: pipes always follow the exact axis of their parent accessory unless manually redirected
+        const followParentAxis = Boolean(inVecParam) && (!node.dir || node.dir === inDir);
+        if (followParentAxis) {
+          outVec = inVec;
+          outDir = nearestDirKey(outVec);
+        } else {
+          outDir = node.dir || inDir;
+          outVec = DIR_VEC[outDir];
+        }
+        end = addVecDir(start, outVec, len);
+      }
+
+      if (hasEndOffset || hasBendOffset) {
+        const mid: Vec3Tuple = {
+          x: (start.x + end.x) / 2,
+          y: (start.y + end.y) / 2,
+          z: (start.z + end.z) / 2,
+        };
+        const rawCtrl: Vec3Tuple = hasBendOffset
+          ? {
+              x: mid.x + node.bendOffset!.x,
+              y: mid.y + node.bendOffset!.y,
+              z: mid.z + node.bendOffset!.z,
+            }
+          : mid;
+        const { control, metrics } = clampControlToDtu(start, end, rawCtrl, node.diameter);
+        if (hasBendOffset) {
+          curveControl = control;
+          curveMinRadiusM = metrics.minRadiusM;
+          curveDtuStatus = metrics.dtuStatus;
+        }
+        curveArcLengthM = metrics.arcLengthM;
+        outVec = hasBendOffset
+          ? metrics.endTangent
+          : normalizeVec({ x: end.x - start.x, y: end.y - start.y, z: end.z - start.z });
         outDir = nearestDirKey(outVec);
       } else {
-        outDir = node.dir || inDir;
-        outVec = DIR_VEC[outDir];
+        curveArcLengthM = len;
+        curveDtuStatus = 'ok';
       }
-      end = addVecDir(start, outVec, len);
+
       const child = childrenByParentPort.get(`${node.id}:0`) || null;
       ports.push({
         nodeId: node.id,
@@ -815,7 +1032,13 @@ export function computeBuilderLayout(network: BuilderNetwork): {
         node.branchDir !== oppositeDir(inDir)
           ? node.branchDir
           : perpendicularDirs(inDir)[0];
-      const branchEnd = addVec(center, safeBranch, FITTING_LENGTH.teArm);
+      const brAngle =
+        typeof node.branchAngleDeg === 'number' && Number.isFinite(node.branchAngleDeg)
+          ? normalizeAngleDeg(node.branchAngleDeg)
+          : angleFromDirKey(inVec, safeBranch);
+      const branchVec = elbowOutVecFromAngle(inVec, brAngle);
+      const branchDirKey = nearestDirKey(branchVec);
+      const branchEnd = addVecDir(center, branchVec, FITTING_LENGTH.teArm);
 
       const child0 = childrenByParentPort.get(`${node.id}:0`) || null;
       const child1 = childrenByParentPort.get(`${node.id}:1`) || null;
@@ -833,10 +1056,10 @@ export function computeBuilderLayout(network: BuilderNetwork): {
       ports.push({
         nodeId: node.id,
         portIndex: 1,
-        label: `Piquage ${node.reducedTo ? `Ø${node.reducedTo}` : `Ø${node.diameter}`}`,
+        label: `Piquage ${formatElbowAngleShort(brAngle, inVec)}`,
         pos: branchEnd,
-        dir: safeBranch,
-        dirVec: DIR_VEC[safeBranch],
+        dir: branchDirKey,
+        dirVec: branchVec,
         water: node.water,
         diameter: node.reducedTo || node.diameter,
         occupiedById: child1?.id ?? null,
@@ -858,28 +1081,35 @@ export function computeBuilderLayout(network: BuilderNetwork): {
         occupiedById: child?.id ?? null,
       });
     } else if (node.kind === 'collecteur') {
-      // End-fed Mâle/Femelle manifold: inlet enters axially at `start`, bar extends along `inDir`,
-      // outlets exit perpendicularly along `outletDir`, and the far axial end stays open
-      // as the opposite gender (Mâle <-> Femelle) for daisy-chaining or plugging.
+      // End-fed Mâle/Femelle manifold: inlet enters axially along `inVec`, bar extends along `inVec`,
+      // outlets exit perpendicularly along continuous `outletAngleDeg` (or `outletDir`), and the far axial end stays open.
       const ways = Math.max(2, Math.min(8, Math.round(node.ways || 4)));
-      const outletDir = resolveCollectorOutletDir(inDir, node.outletDir);
+      const fallbackOutletDir = resolveCollectorOutletDir(inDir, node.outletDir);
+      const colAngle =
+        typeof node.outletAngleDeg === 'number' && Number.isFinite(node.outletAngleDeg)
+          ? normalizeAngleDeg(node.outletAngleDeg)
+          : angleFromDirKey(inVec, fallbackOutletDir);
+      const outletVec = elbowOutVecFromAngle(inVec, colAngle);
+      const outletDirKey = nearestDirKey(outletVec);
       const inletGender = node.collectorInletGender || 'femelle';
       const farGenderLabel = inletGender === 'femelle' ? 'Bout Mâle' : 'Bout Femelle';
       const firstStation = FITTING_LENGTH.collecteurInlet;
       const pitch = FITTING_LENGTH.collecteurPortPitch;
-      end = addVec(start, inDir, firstStation + (ways - 1) * pitch + 0.16);
-      outDir = outletDir;
+      end = addVecDir(start, inVec, firstStation + (ways - 1) * pitch + 0.16);
+      outDir = outletDirKey;
+      outVec = outletVec;
 
       for (let w = 0; w < ways; w++) {
-        const onBar = addVec(start, inDir, firstStation + w * pitch);
-        const portPos = addVec(onBar, outletDir, FITTING_LENGTH.collecteurPortRise);
+        const onBar = addVecDir(start, inVec, firstStation + w * pitch);
+        const portPos = addVecDir(onBar, outletVec, FITTING_LENGTH.collecteurPortRise);
         const child = childrenByParentPort.get(`${node.id}:${w}`) || null;
         ports.push({
           nodeId: node.id,
           portIndex: w,
           label: `Voie ${w + 1}`,
           pos: portPos,
-          dir: outletDir,
+          dir: outletDirKey,
+          dirVec: outletVec,
           water: node.water,
           diameter: '16',
           occupiedById: child?.id ?? null,
@@ -894,6 +1124,7 @@ export function computeBuilderLayout(network: BuilderNetwork): {
         label: farGenderLabel,
         pos: end,
         dir: inDir,
+        dirVec: inVec,
         water: node.water,
         diameter: node.diameter,
         occupiedById: farChild?.id ?? null,
@@ -903,6 +1134,7 @@ export function computeBuilderLayout(network: BuilderNetwork): {
       const geom = computeChauffeEauGeometry(start, inDir);
       end = geom.hotPos;
       outDir = geom.hotDir;
+      outVec = DIR_VEC[geom.hotDir];
       const hotChild = childrenByParentPort.get(`${node.id}:0`) || null;
       ports.push({
         nodeId: node.id,
@@ -910,6 +1142,7 @@ export function computeBuilderLayout(network: BuilderNetwork): {
         label: 'Sortie EC (chaud)',
         pos: geom.hotPos,
         dir: geom.hotDir,
+        dirVec: DIR_VEC[geom.hotDir],
         water: 'c',
         diameter: node.diameter,
         occupiedById: hotChild?.id ?? null,
@@ -918,7 +1151,8 @@ export function computeBuilderLayout(network: BuilderNetwork): {
     } else {
       // 'raccord' terminal fitting / appliance
       outDir = inDir;
-      end = addVec(start, inDir, FITTING_LENGTH.raccord);
+      outVec = inVec;
+      end = addVecDir(start, inVec, FITTING_LENGTH.raccord);
       if (isDualWaterFixture(node.terminalType)) {
         const sideDir = getDualFixtureOffsetDir(inDir);
         const spacing = dualFixtureSpacing(node.terminalType);
@@ -931,6 +1165,7 @@ export function computeBuilderLayout(network: BuilderNetwork): {
           label: neededWater === 'c' ? 'Entrée EC (chaud)' : 'Entrée EF (froid)',
           pos: targetPos,
           dir: inDir,
+          dirVec: inVec,
           water: neededWater,
           diameter: node.diameter,
           occupiedById: null,
@@ -948,6 +1183,10 @@ export function computeBuilderLayout(network: BuilderNetwork): {
       outDir,
       inVec,
       outVec,
+      ...(curveControl ? { curveControl } : {}),
+      ...(curveMinRadiusM !== undefined ? { curveMinRadiusM } : {}),
+      ...(curveArcLengthM !== undefined ? { curveArcLengthM } : {}),
+      ...(curveDtuStatus ? { curveDtuStatus } : {}),
       ports,
       depth,
     };

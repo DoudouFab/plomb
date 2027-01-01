@@ -62,14 +62,24 @@ export interface BuilderNode {
   elbowAngleDeg?: number;
   /** Secondary branch direction for 'te' */
   branchDir?: DirKey;
+  /** Continuous roll orientation in degrees (0..359) around the incoming axis for 'te' branch */
+  branchAngleDeg?: number;
   /** Secondary reduced diameter for 'coude' or 'te' branch */
   reducedTo?: BuilderDiameter;
   /** Finish for 'tube' */
   finish?: TubeFinish;
+  /** Relative 3D vector from tube start to end when user drags the pipe endpoint freely */
+  endOffset?: Vec3Tuple;
+  /** 3D offset of the Quadratic Bézier control point from the chord midpoint when bending a tube */
+  bendOffset?: Vec3Tuple;
   /** Number of outlet ports (2..8) for 'collecteur' */
   ways?: number;
   /** Direction toward which collector outlets exit (perpendicular to end-fed inlet axis) */
   outletDir?: DirKey;
+  /** Continuous roll orientation in degrees (0..359) around the incoming axis for 'collecteur' outlets */
+  outletAngleDeg?: number;
+  /** Roll angle in degrees (0..359) for 'vanne' lever handle */
+  rollAngleDeg?: number;
   /** Which threaded end the supply enters on ('femelle' => opposite end is 'male', and vice versa) */
   collectorInletGender?: 'male' | 'femelle';
   /** Whether collector outlets have integrated shutoff valves */
@@ -124,6 +134,11 @@ export interface ComputedPlacement {
   outDir: DirKey;
   inVec?: Vec3Tuple;
   outVec?: Vec3Tuple;
+  /** Exact incoming flow unit vector for fitting rotation gizmo alignment */
+  curveControl?: Vec3Tuple;
+  curveMinRadiusM?: number;
+  curveArcLengthM?: number;
+  curveDtuStatus?: 'ok' | 'tool_required' | 'limit';
   ports: PortPlacement[];
   depth: number;
 }

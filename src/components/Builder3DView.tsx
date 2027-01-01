@@ -36,7 +36,9 @@ import {
 import { TubeFinish, WaterType } from '../types/plumbing';
 import {
   angleFromDirKey,
+  angleFromOutVec,
   buildAutoRouteNodes,
+  clampControlToDtu,
   computeBuilderBom,
   computeBuilderLayout,
   createBlankNetwork,
@@ -46,6 +48,7 @@ import {
   formatElbowAngleShort,
   getBreadcrumbPath,
   getDescendantIds,
+  getDtuBendLimits,
   getRelativeDirOptions,
   connectPipesToCollector,
   groupValvesIntoCollector,
@@ -57,6 +60,7 @@ import {
 } from '../utils/builder3dLayout';
 import {
   PlumbingMaterialLib,
+  buildGizmoHandlesMesh,
   buildPlacementMesh,
   buildPortMarkerMesh,
   createPlumbingMaterials,
@@ -111,16 +115,28 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const [routeTargetKey, setRouteTargetKey] = useState<string>('');
   const [targetCollectorId, setTargetCollectorId] = useState<string>('');
   const [routeNotice, setRouteNotice] = useState<string | null>(null);
+  const [dragHud, setDragHud] = useState<{ text: string; tone: 'ok' | 'warn' | 'limit' } | null>(null);
   const [blankStart, setBlankStart] = useState<StartFixtureType>('compteur_m_20_27');
   const [blankDia, setBlankDia] = useState<BuilderDiameter>('26');
   const [blankWater, setBlankWater] = useState<WaterType>('f');
 
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneGroupRef = useRef<THREE.Group | null>(null);
+  const gizmoGroupRef = useRef<THREE.Group | null>(null);
   const matsRef = useRef<PlumbingMaterialLib | null>(null);
   const requestRenderRef = useRef<(() => void) | null>(null);
   const setCamGoalRef = useRef<((pos: THREE.Vector3, target: THREE.Vector3) => void) | null>(null);
   const onPickRef = useRef<(nodeId: string | null, portKey: string | null, additive?: boolean) => void>(() => {});
+  const networkRef = useRef(network);
+  const layoutRef = useRef<ReturnType<typeof computeBuilderLayout> | null>(null);
+  const onChangeNetworkRef = useRef(onChangeNetwork);
+  const pushHistoryRef = useRef<(snapshot: BuilderNetwork) => void>(() => {});
+
+  networkRef.current = network;
+  onChangeNetworkRef.current = onChangeNetwork;
+  pushHistoryRef.current = (snapshot: BuilderNetwork) => {
+    setHistory((prev) => [...prev.slice(-39), snapshot]);
+  };
 
   const resetTransientState = useCallback(() => {
     setHistory([]);
@@ -141,6 +157,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   }, [network.nodes.length, resetTransientState]);
 
   const layout = useMemo(() => computeBuilderLayout(network), [network]);
+  layoutRef.current = layout;
   const bom = useMemo(() => computeBuilderBom(network), [network]);
 
   // Keep an active open port selected whenever the tree changes
@@ -186,13 +203,15 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       setNextDir(activePort.dir);
     }
     const validPerp = perpendicularDirs(activePort.dir);
-    if ((addKind === 'coude' || addKind === 'te') && !validPerp.includes(nextDir)) {
+    if (addKind === 'tube') {
+      setNextDir(activePort.dir);
+    } else if ((addKind === 'coude' || addKind === 'te') && !validPerp.includes(nextDir)) {
       setNextDir(validPerp[0]);
     }
     if (!validPerp.includes(colOutletDir)) {
       setColOutletDir(resolveCollectorOutletDir(activePort.dir));
     }
-  }, [activePortIdentity, addKind]);
+  }, [activePortIdentity, activePort?.dir, addKind]);
 
   // Pick handler invoked from 3D raycast (Ctrl/Cmd + click enables multi-selection)
   onPickRef.current = (nodeId, portKey, additive = false) => {
@@ -355,6 +374,10 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     scene.add(modelGroup);
     sceneGroupRef.current = modelGroup;
 
+    const gizmoGroup = new THREE.Group();
+    scene.add(gizmoGroup);
+    gizmoGroupRef.current = gizmoGroup;
+
     // On-demand coalesced rendering + smooth camera damping
     let frameId = 0;
     let renderBusy = false;
@@ -440,21 +463,395 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       camAnimActive = false;
     });
 
-    // Pointer picking (distinguish click from orbit drag)
+    // Pointer picking + direct 3D gizmo dragging (rotate accessories, bend tubes, drag tube endpoints)
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
+    const dragPlane = new THREE.Plane();
+    const hitPoint = new THREE.Vector3();
+    const camDir = new THREE.Vector3();
     let downX = 0;
     let downY = 0;
+    let activeDrag:
+      | null
+      | {
+          type: 'rotate' | 'bend' | 'endpoint';
+          nodeId: string;
+          center: THREE.Vector3;
+          inVec: { x: number; y: number; z: number };
+          startSnapshot: BuilderNetwork;
+          startPt: { x: number; y: number; z: number };
+          endPt: { x: number; y: number; z: number };
+          lastNetwork: BuilderNetwork;
+          pointerId: number;
+          rafPending: boolean;
+        } = null;
+
+    const updatePointer = (e: PointerEvent) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    };
+
+    const snapAngle = (deg: number): number => {
+      const snaps = [0, 45, 90, 135, 180, 225, 270, 315, 360];
+      for (const s of snaps) {
+        if (Math.abs(deg - s) <= 4) return s % 360;
+      }
+      return normalizeAngleDeg(deg);
+    };
 
     const onPointerDown = (e: PointerEvent) => {
       downX = e.clientX;
       downY = e.clientY;
+      if (e.button !== 0 || e.ctrlKey || e.metaKey) return;
+
+      updatePointer(e);
+      raycaster.setFromCamera(pointer, camera);
+
+      const gHits = raycaster.intersectObjects(gizmoGroup.children, true);
+      const gizmoHit = gHits.find((h) => typeof h.object.userData?.gizmoType === 'string');
+      if (gizmoHit && layoutRef.current) {
+        const gType = gizmoHit.object.userData.gizmoType as 'rotate' | 'bend' | 'endpoint';
+        const nodeId = String(gizmoHit.object.userData.nodeId || '');
+        const pl = layoutRef.current.byId.get(nodeId);
+        if (pl) {
+          const inVec = pl.inVec || {
+            x: pl.inDir === '+x' ? 1 : pl.inDir === '-x' ? -1 : 0,
+            y: pl.inDir === '+y' ? 1 : pl.inDir === '-y' ? -1 : 0,
+            z: pl.inDir === '+z' ? 1 : pl.inDir === '-z' ? -1 : 0,
+          };
+          const centerDist =
+            pl.node.kind === 'coude'
+              ? 0.16
+              : pl.node.kind === 'te'
+              ? 0.18
+              : pl.node.kind === 'vanne'
+              ? 0.12
+              : 0.32;
+          const center = new THREE.Vector3(
+            pl.start.x + inVec.x * centerDist,
+            pl.start.y + inVec.y * centerDist,
+            pl.start.z + inVec.z * centerDist
+          );
+
+          if (gType === 'rotate') {
+            dragPlane.setFromNormalAndCoplanarPoint(
+              new THREE.Vector3(inVec.x, inVec.y, inVec.z).normalize(),
+              center
+            );
+          } else {
+            camera.getWorldDirection(camDir);
+            const anchor =
+              gType === 'endpoint'
+                ? new THREE.Vector3(pl.end.x, pl.end.y, pl.end.z)
+                : new THREE.Vector3(
+                    pl.curveControl
+                      ? 0.25 * pl.start.x + 0.5 * pl.curveControl.x + 0.25 * pl.end.x
+                      : (pl.start.x + pl.end.x) / 2,
+                    pl.curveControl
+                      ? 0.25 * pl.start.y + 0.5 * pl.curveControl.y + 0.25 * pl.end.y
+                      : (pl.start.y + pl.end.y) / 2,
+                    pl.curveControl
+                      ? 0.25 * pl.start.z + 0.5 * pl.curveControl.z + 0.25 * pl.end.z
+                      : (pl.start.z + pl.end.z) / 2
+                  );
+            dragPlane.setFromNormalAndCoplanarPoint(camDir.clone().negate(), anchor);
+          }
+
+          activeDrag = {
+            type: gType,
+            nodeId,
+            center,
+            inVec,
+            startSnapshot: networkRef.current,
+            startPt: { ...pl.start },
+            endPt: { ...pl.end },
+            lastNetwork: networkRef.current,
+            pointerId: e.pointerId,
+            rafPending: false,
+          };
+          controls.enabled = false;
+          renderer.domElement.style.cursor = 'grabbing';
+          try {
+            renderer.domElement.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+          e.stopPropagation();
+        }
+      }
     };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!activeDrag) {
+        // Lightweight hover cursor feedback on gizmo handles
+        if (gizmoGroup.children.length > 0 && e.buttons === 0) {
+          updatePointer(e);
+          raycaster.setFromCamera(pointer, camera);
+          const gHits = raycaster.intersectObjects(gizmoGroup.children, true);
+          const over = gHits.some((h) => typeof h.object.userData?.gizmoType === 'string');
+          renderer.domElement.style.cursor = over ? 'grab' : '';
+        }
+        return;
+      }
+
+      updatePointer(e);
+      raycaster.setFromCamera(pointer, camera);
+      if (!raycaster.ray.intersectPlane(dragPlane, hitPoint)) return;
+
+      const drag = activeDrag;
+      const curNet = drag.lastNetwork;
+      const targetNode = curNet.nodes.find((n) => n.id === drag.nodeId);
+      if (!targetNode) return;
+
+      if (drag.type === 'rotate') {
+        const rawDeg = angleFromOutVec(drag.inVec, {
+          x: hitPoint.x - drag.center.x,
+          y: hitPoint.y - drag.center.y,
+          z: hitPoint.z - drag.center.z,
+        });
+        const deg = e.shiftKey ? normalizeAngleDeg(rawDeg) : snapAngle(rawDeg);
+        const dirVec = elbowOutVecFromAngle(drag.inVec, deg);
+        const dirKey = nearestDirKey(dirVec);
+        const angleTxt = formatElbowAngleShort(deg, drag.inVec);
+
+        const nextNodes = curNet.nodes.map((n) => {
+          if (n.id !== drag.nodeId) return n;
+          if (n.kind === 'coude') {
+            return {
+              ...n,
+              elbowAngleDeg: deg,
+              dir: dirKey,
+              label: `Coude 90° ${angleTxt}`,
+            };
+          }
+          if (n.kind === 'te') {
+            return {
+              ...n,
+              branchAngleDeg: deg,
+              branchDir: dirKey,
+            };
+          }
+          if (n.kind === 'collecteur') {
+            return {
+              ...n,
+              outletAngleDeg: deg,
+              outletDir: dirKey,
+            };
+          }
+          return {
+            ...n,
+            rollAngleDeg: deg,
+          };
+        });
+        const nextNet = { ...curNet, nodes: nextNodes };
+        drag.lastNetwork = nextNet;
+        const kindLabel =
+          targetNode.kind === 'coude'
+            ? 'Coude'
+            : targetNode.kind === 'te'
+            ? 'Té'
+            : targetNode.kind === 'collecteur'
+            ? 'Collecteur'
+            : 'Vanne';
+        setDragHud({ text: `${kindLabel} : ${angleTxt}`, tone: 'ok' });
+        if (!drag.rafPending) {
+          drag.rafPending = true;
+          requestAnimationFrame(() => {
+            if (!activeDrag) return;
+            drag.rafPending = false;
+            onChangeNetworkRef.current(activeDrag.lastNetwork);
+          });
+        }
+      } else if (drag.type === 'bend') {
+        const mid = {
+          x: (drag.startPt.x + drag.endPt.x) / 2,
+          y: (drag.startPt.y + drag.endPt.y) / 2,
+          z: (drag.startPt.z + drag.endPt.z) / 2,
+        };
+        // Make the curve apex pass straight through the mouse cursor: P1 = 2*M_target - 0.5*(P0 + P2)
+        const desiredMid = {
+          x: hitPoint.x,
+          y: Math.max(0.08, hitPoint.y),
+          z: hitPoint.z,
+        };
+        const rawCtrl = {
+          x: 2 * desiredMid.x - mid.x,
+          y: 2 * desiredMid.y - mid.y,
+          z: 2 * desiredMid.z - mid.z,
+        };
+        const limits = getDtuBendLimits(targetNode.diameter);
+        const { control, clamped, metrics } = clampControlToDtu(
+          drag.startPt,
+          drag.endPt,
+          rawCtrl,
+          targetNode.diameter
+        );
+        const bendOff = {
+          x: Math.round((control.x - mid.x) * 1000) / 1000,
+          y: Math.round((control.y - mid.y) * 1000) / 1000,
+          z: Math.round((control.z - mid.z) * 1000) / 1000,
+        };
+        const isNearlyStraight = Math.hypot(bendOff.x, bendOff.y, bendOff.z) < 0.02;
+        const nextLen = metrics.arcLengthM;
+        const nextNodes = curNet.nodes.map((n) =>
+          n.id === drag.nodeId
+            ? {
+                ...n,
+                bendOffset: isNearlyStraight ? undefined : bendOff,
+                lengthM: nextLen,
+                label: `Tube ${nextLen} m Ø${n.diameter}`,
+              }
+            : n
+        );
+        const nextNet = { ...curNet, nodes: nextNodes };
+        drag.lastNetwork = nextNet;
+        const rMm = Number.isFinite(metrics.minRadiusM)
+          ? Math.round(metrics.minRadiusM * 1000)
+          : 999;
+        if (isNearlyStraight) {
+          setDragHud({ text: `Tube droit · ${nextLen} m`, tone: 'ok' });
+        } else if (clamped || metrics.dtuStatus === 'limit') {
+          setDragHud({
+            text: `Rayon min DTU atteint : R = ${limits.toolMinMm} mm (Ø${targetNode.diameter}) · ${nextLen} m`,
+            tone: 'limit',
+          });
+        } else if (metrics.dtuStatus === 'tool_required') {
+          setDragHud({
+            text: `R = ${rMm} mm · Ressort/cintreuse requis (DTU 5×D = ${limits.handMinMm} mm) · ${nextLen} m`,
+            tone: 'warn',
+          });
+        } else {
+          setDragHud({
+            text: `R = ${rMm} mm · OK DTU (min ${limits.handMinMm} mm) · ${nextLen} m`,
+            tone: 'ok',
+          });
+        }
+        if (!drag.rafPending) {
+          drag.rafPending = true;
+          requestAnimationFrame(() => {
+            if (!activeDrag) return;
+            drag.rafPending = false;
+            onChangeNetworkRef.current(activeDrag.lastNetwork);
+          });
+        }
+      } else if (drag.type === 'endpoint') {
+        const clampedY = Math.max(0.1, hitPoint.y);
+        let dx = hitPoint.x - drag.startPt.x;
+        let dy = clampedY - drag.startPt.y;
+        let dz = hitPoint.z - drag.startPt.z;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist < 0.15) {
+          const s = 0.15 / Math.max(1e-4, dist);
+          dx *= s;
+          dy *= s;
+          dz *= s;
+        }
+        // Subtle 5 cm grid snap unless Shift held
+        if (!e.shiftKey) {
+          dx = Math.round(dx * 20) / 20;
+          dy = Math.round(dy * 20) / 20;
+          dz = Math.round(dz * 20) / 20;
+        }
+        const endOff = {
+          x: Math.round(dx * 1000) / 1000,
+          y: Math.round(dy * 1000) / 1000,
+          z: Math.round(dz * 1000) / 1000,
+        };
+        const newEnd = {
+          x: drag.startPt.x + endOff.x,
+          y: drag.startPt.y + endOff.y,
+          z: drag.startPt.z + endOff.z,
+        };
+        const newMid = {
+          x: (drag.startPt.x + newEnd.x) / 2,
+          y: (drag.startPt.y + newEnd.y) / 2,
+          z: (drag.startPt.z + newEnd.z) / 2,
+        };
+        let nextLen = Math.max(0.15, Math.round(Math.hypot(endOff.x, endOff.y, endOff.z) * 100) / 100);
+        let nextBend = targetNode.bendOffset;
+        let statusTone: 'ok' | 'warn' | 'limit' = 'ok';
+        let hudExtra = '';
+        if (nextBend) {
+          const rawCtrl = {
+            x: newMid.x + nextBend.x,
+            y: newMid.y + nextBend.y,
+            z: newMid.z + nextBend.z,
+          };
+          const { control, metrics, clamped } = clampControlToDtu(
+            drag.startPt,
+            newEnd,
+            rawCtrl,
+            targetNode.diameter
+          );
+          nextBend = {
+            x: Math.round((control.x - newMid.x) * 1000) / 1000,
+            y: Math.round((control.y - newMid.y) * 1000) / 1000,
+            z: Math.round((control.z - newMid.z) * 1000) / 1000,
+          };
+          nextLen = metrics.arcLengthM;
+          if (clamped) {
+            statusTone = 'limit';
+            hudExtra = ` · DTU R min`;
+          } else if (metrics.dtuStatus === 'tool_required') {
+            statusTone = 'warn';
+            hudExtra = ` · Ressort requis`;
+          }
+        }
+        const nextNodes = curNet.nodes.map((n) =>
+          n.id === drag.nodeId
+            ? {
+                ...n,
+                endOffset: endOff,
+                bendOffset: nextBend,
+                dir: nearestDirKey(endOff),
+                lengthM: nextLen,
+                label: `Tube ${nextLen} m Ø${n.diameter}`,
+              }
+            : n
+        );
+        const nextNet = { ...curNet, nodes: nextNodes };
+        drag.lastNetwork = nextNet;
+        setDragHud({
+          text: `Long. ${nextLen} m · Extrémité placée${hudExtra}`,
+          tone: statusTone,
+        });
+        if (!drag.rafPending) {
+          drag.rafPending = true;
+          requestAnimationFrame(() => {
+            if (!activeDrag) return;
+            drag.rafPending = false;
+            onChangeNetworkRef.current(activeDrag.lastNetwork);
+          });
+        }
+      }
+    };
+
+    const endGizmoDrag = () => {
+      if (!activeDrag) return;
+      const finished = activeDrag;
+      activeDrag = null;
+      controls.enabled = true;
+      renderer.domElement.style.cursor = '';
+      try {
+        renderer.domElement.releasePointerCapture(finished.pointerId);
+      } catch {
+        // ignore
+      }
+      if (finished.lastNetwork !== finished.startSnapshot) {
+        pushHistoryRef.current(finished.startSnapshot);
+        onChangeNetworkRef.current(finished.lastNetwork);
+      }
+      setDragHud(null);
+    };
+
     const onPointerUp = (e: PointerEvent) => {
+      if (activeDrag) {
+        endGizmoDrag();
+        return;
+      }
       if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
-      const rect = renderer.domElement.getBoundingClientRect();
-      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      updatePointer(e);
       raycaster.setFromCamera(pointer, camera);
       const hits = raycaster.intersectObjects(modelGroup.children, true);
       const additive = e.ctrlKey || e.metaKey;
@@ -480,7 +877,9 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     };
 
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
+    renderer.domElement.addEventListener('pointercancel', endGizmoDrag);
 
     const resizeObserver = new ResizeObserver(() => {
       const w = mount.clientWidth || 800;
@@ -502,9 +901,12 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       clearTimeout(frameId);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('pointercancel', endGizmoDrag);
       controls.dispose();
       disposeObjectTree(modelGroup);
+      disposeObjectTree(gizmoGroup);
       floorGeo.dispose();
       mats.dispose();
       envRT.dispose();
@@ -515,14 +917,17 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     };
   }, []);
 
-  // Rebuild 3D meshes whenever layout / selection / active port changes
+  // Rebuild 3D meshes + active selection drag gizmos whenever layout / selection / active port changes
   useEffect(() => {
     const group = sceneGroupRef.current;
+    const gizmoGroup = gizmoGroupRef.current;
     const mats = matsRef.current;
-    if (!group || !mats) return;
+    if (!group || !gizmoGroup || !mats) return;
 
     disposeObjectTree(group);
     group.clear();
+    disposeObjectTree(gizmoGroup);
+    gizmoGroup.clear();
 
     const activeKey = activePort ? `${activePort.nodeId}:${activePort.portIndex}` : null;
 
@@ -544,8 +949,17 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       }
     }
 
+    // Show interactive mouse drag gizmos on the single selected piece
+    if (selectedNodeIds.length === 1) {
+      const selPl = layout.byId.get(selectedNodeIds[0]);
+      if (selPl) {
+        const gMesh = buildGizmoHandlesMesh(selPl, mats);
+        if (gMesh) gizmoGroup.add(gMesh);
+      }
+    }
+
     requestRenderRef.current?.();
-  }, [layout, selectedNodeIdSet, activePort]);
+  }, [layout, selectedNodeIdSet, selectedNodeIds, activePort]);
 
   // Smooth camera preset framing
   const frameCamera = useCallback(
@@ -1033,9 +1447,24 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       </div>
 
       {/* Subtle centered floating notice */}
-      {routeNotice && (
+      {routeNotice && !dragHud && (
         <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-20 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg shadow-sm px-3 py-1.5 text-xs font-medium whitespace-nowrap">
           {routeNotice}
+        </div>
+      )}
+
+      {/* Live drag feedback badge (orientation degrees / DTU bend radius) */}
+      {dragHud && (
+        <div
+          className={`pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-20 rounded-lg shadow-md px-3 py-1.5 text-xs font-semibold font-mono whitespace-nowrap border ${
+            dragHud.tone === 'limit'
+              ? 'bg-red-50 border-red-300 text-red-900'
+              : dragHud.tone === 'warn'
+              ? 'bg-amber-50 border-amber-300 text-amber-900'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+          }`}
+        >
+          {dragHud.text}
         </div>
       )}
 
@@ -1448,48 +1877,90 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
               );
             })() : editingNode && selectedNode ? (
               <div className="p-3 flex flex-wrap items-center gap-2.5">
-                {selectedNode.kind === 'tube' && (
-                  <>
-                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
-                      Longueur
-                      <input
-                        type="number"
-                        min={0.2}
-                        max={40}
-                        step={0.1}
-                        value={selectedNode.lengthM ?? 1}
-                        onChange={(e) => {
-                          const v = Math.max(0.15, Math.min(40, Number(e.target.value) || 0.5));
-                          handleUpdateSelected({ lengthM: v, label: `Tube ${v} m Ø${selectedNode.diameter}` });
-                        }}
-                        className="w-16 px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md text-right text-slate-900"
-                      />
-                      <span className="text-slate-400">m</span>
-                    </label>
-                    <select
-                      value={selectedNode.diameter}
-                      onChange={(e) =>
-                        handleUpdateSelected({ diameter: e.target.value as BuilderDiameter })
-                      }
-                      className="px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
-                    >
-                      {BUILDER_DIAMETERS.map((d) => (
-                        <option key={d} value={d}>Ø{d} mm</option>
-                      ))}
-                    </select>
-                    <select
-                      value={selectedNode.finish || 'gaine'}
-                      onChange={(e) =>
-                        handleUpdateSelected({ finish: e.target.value as TubeFinish })
-                      }
-                      className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
-                    >
-                      <option value="nu">Nu</option>
-                      <option value="gaine">Gainé</option>
-                      <option value="isole">Isolé</option>
-                    </select>
-                  </>
-                )}
+                {selectedNode.kind === 'tube' && (() => {
+                  const selPl = layout.byId.get(selectedNode.id);
+                  const limits = getDtuBendLimits(selectedNode.diameter);
+                  const isBent = Boolean(selectedNode.bendOffset || selectedNode.endOffset);
+                  const rMm =
+                    selPl?.curveMinRadiusM !== undefined && Number.isFinite(selPl.curveMinRadiusM)
+                      ? Math.round(selPl.curveMinRadiusM * 1000)
+                      : null;
+                  return (
+                    <>
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                        Longueur
+                        <input
+                          type="number"
+                          min={0.2}
+                          max={40}
+                          step={0.1}
+                          value={selectedNode.lengthM ?? 1}
+                          onChange={(e) => {
+                            const v = Math.max(0.15, Math.min(40, Number(e.target.value) || 0.5));
+                            handleUpdateSelected({
+                              lengthM: v,
+                              endOffset: undefined,
+                              bendOffset: undefined,
+                              label: `Tube ${v} m Ø${selectedNode.diameter}`,
+                            });
+                          }}
+                          className="w-16 px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md text-right text-slate-900"
+                        />
+                        <span className="text-slate-400">m</span>
+                      </label>
+                      <select
+                        value={selectedNode.diameter}
+                        onChange={(e) =>
+                          handleUpdateSelected({ diameter: e.target.value as BuilderDiameter })
+                        }
+                        className="px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900"
+                      >
+                        {BUILDER_DIAMETERS.map((d) => (
+                          <option key={d} value={d}>Ø{d} mm</option>
+                        ))}
+                      </select>
+                      <select
+                        value={selectedNode.finish || 'gaine'}
+                        onChange={(e) =>
+                          handleUpdateSelected({ finish: e.target.value as TubeFinish })
+                        }
+                        className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                      >
+                        <option value="nu">Nu</option>
+                        <option value="gaine">Gainé</option>
+                        <option value="isole">Isolé</option>
+                      </select>
+                      {isBent && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateSelected({
+                              bendOffset: undefined,
+                              endOffset: undefined,
+                            })
+                          }
+                          className="px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer whitespace-nowrap"
+                          title="Supprimer la courbure et réaligner le tube sur l’axe de son accessoire"
+                        >
+                          Remettre droit
+                        </button>
+                      )}
+                      <span
+                        className={`text-[11px] whitespace-nowrap ${
+                          selPl?.curveDtuStatus === 'limit'
+                            ? 'text-red-700 font-semibold'
+                            : selPl?.curveDtuStatus === 'tool_required'
+                            ? 'text-amber-700 font-medium'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        {rMm !== null
+                          ? `R ${rMm} mm (DTU min ${limits.handMinMm} mm main / ${limits.toolMinMm} mm ressort)`
+                          : `Glissez ● bleu pour courber · ◆ vert pour placer (DTU ≥ ${limits.handMinMm} mm)`}
+                      </span>
+                    </>
+                  );
+                })()}
 
                 {selectedNode.kind === 'coude' && (() => {
                   const selPl = layout.byId.get(selectedNode.id);
@@ -1552,39 +2023,76 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                           </button>
                         ))}
                       </div>
+                      <span className="hidden md:inline text-[11px] text-slate-400">
+                        · Glissez la poignée jaune
+                      </span>
                     </div>
                   );
                 })()}
 
                 {selectedNode.kind === 'te' && (() => {
                   const selPl = layout.byId.get(selectedNode.id);
-                  const opts = selPl ? getRelativeDirOptions(selPl.inDir) : [];
+                  const inVec = selPl?.inVec || {
+                    x: selPl?.inDir === '+x' ? 1 : selPl?.inDir === '-x' ? -1 : 0,
+                    y: selPl?.inDir === '+y' ? 1 : selPl?.inDir === '-y' ? -1 : 0,
+                    z: selPl?.inDir === '+z' ? 1 : selPl?.inDir === '-z' ? -1 : 0,
+                  };
+                  const currentDeg =
+                    typeof selectedNode.branchAngleDeg === 'number'
+                      ? normalizeAngleDeg(selectedNode.branchAngleDeg)
+                      : angleFromDirKey(inVec, selectedNode.branchDir || selPl?.ports[1]?.dir || '+y');
+                  const applyBrAngle = (rawDeg: number) => {
+                    const deg = normalizeAngleDeg(rawDeg);
+                    const bv = elbowOutVecFromAngle(inVec, deg);
+                    handleUpdateSelected({
+                      branchAngleDeg: deg,
+                      branchDir: nearestDirKey(bv),
+                    });
+                  };
                   return (
-                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
-                      Piquage
-                      <select
-                        value={selectedNode.branchDir || selPl?.ports[1]?.dir || opts[0]?.key}
-                        onChange={(e) =>
-                          handleUpdateSelected({ branchDir: e.target.value as DirKey })
-                        }
-                        className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
-                      >
-                        {opts.map((o) => (
-                          <option key={o.key} value={o.key}>
-                            {o.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-700">
+                      <span className="font-medium text-slate-500">Piquage</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={355}
+                        step={5}
+                        value={currentDeg}
+                        onChange={(e) => applyBrAngle(Number(e.target.value))}
+                        className="w-28 sm:w-32 accent-[#174A86] cursor-pointer"
+                      />
+                      <span className="font-mono text-xs text-slate-700 w-9 text-right">
+                        {currentDeg}°
+                      </span>
+                      <span className="hidden md:inline text-[11px] text-slate-400">
+                        · Glissez la poignée jaune
+                      </span>
+                    </div>
                   );
                 })()}
 
                 {selectedNode.kind === 'collecteur' && (() => {
                   const selPl = layout.byId.get(selectedNode.id);
-                  const opts = selPl ? getRelativeDirOptions(selPl.inDir) : [];
-                  const curOut = selPl
+                  const inVec = selPl?.inVec || {
+                    x: selPl?.inDir === '+x' ? 1 : selPl?.inDir === '-x' ? -1 : 0,
+                    y: selPl?.inDir === '+y' ? 1 : selPl?.inDir === '-y' ? -1 : 0,
+                    z: selPl?.inDir === '+z' ? 1 : selPl?.inDir === '-z' ? -1 : 0,
+                  };
+                  const fbOut = selPl
                     ? resolveCollectorOutletDir(selPl.inDir, selectedNode.outletDir)
                     : selectedNode.outletDir || '+z';
+                  const currentDeg =
+                    typeof selectedNode.outletAngleDeg === 'number'
+                      ? normalizeAngleDeg(selectedNode.outletAngleDeg)
+                      : angleFromDirKey(inVec, fbOut);
+                  const applyColAngle = (rawDeg: number) => {
+                    const deg = normalizeAngleDeg(rawDeg);
+                    const ov = elbowOutVecFromAngle(inVec, deg);
+                    handleUpdateSelected({
+                      outletAngleDeg: deg,
+                      outletDir: nearestDirKey(ov),
+                    });
+                  };
                   return (
                     <>
                       <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
@@ -1602,22 +2110,19 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                           ))}
                         </select>
                       </label>
-                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
-                        Départs
-                        <select
-                          value={curOut}
-                          onChange={(e) =>
-                            handleUpdateSelected({ outletDir: e.target.value as DirKey })
-                          }
-                          className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
-                        >
-                          {opts.map((o) => (
-                            <option key={o.key} value={o.key}>
-                              {o.label}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
+                      <div className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                        <span>Départs</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={355}
+                          step={5}
+                          value={currentDeg}
+                          onChange={(e) => applyColAngle(Number(e.target.value))}
+                          className="w-24 accent-[#174A86] cursor-pointer"
+                        />
+                        <span className="font-mono text-slate-800 w-9 text-right">{currentDeg}°</span>
+                      </div>
                       <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
                         Entrée
                         <select
@@ -1636,6 +2141,26 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                     </>
                   );
                 })()}
+
+                {selectedNode.kind === 'vanne' && (
+                  <div className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                    <span>Orientation</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={355}
+                      step={5}
+                      value={normalizeAngleDeg(selectedNode.rollAngleDeg || 0)}
+                      onChange={(e) =>
+                        handleUpdateSelected({ rollAngleDeg: normalizeAngleDeg(Number(e.target.value)) })
+                      }
+                      className="w-24 accent-[#174A86] cursor-pointer"
+                    />
+                    <span className="font-mono text-slate-800 w-9 text-right">
+                      {normalizeAngleDeg(selectedNode.rollAngleDeg || 0)}°
+                    </span>
+                  </div>
+                )}
 
                 {(selectedNode.kind === 'coude' ||
                   selectedNode.kind === 'te' ||

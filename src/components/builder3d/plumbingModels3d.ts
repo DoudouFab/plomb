@@ -9,9 +9,14 @@ import {
 } from '../../types/builder3d';
 import {
   FITTING_LENGTH,
+  angleFromDirKey,
   computeChauffeEauGeometry,
   dualFixtureSpacing,
+  elbowOutVecFromAngle,
+  evaluateTubeCurve,
   getDualFixtureOffsetDir,
+  getElbowFrame,
+  normalizeAngleDeg,
   radiusForDiameter,
   resolveCollectorOutletDir,
 } from '../../utils/builder3dLayout';
@@ -168,6 +173,12 @@ export interface PlumbingMaterialLib {
   portHotWaiting: THREE.MeshStandardMaterial;
   portColdWaiting: THREE.MeshStandardMaterial;
   portConnected: THREE.MeshStandardMaterial;
+  gizmoRing: THREE.MeshBasicMaterial;
+  gizmoKnob: THREE.MeshStandardMaterial;
+  gizmoBend: THREE.MeshStandardMaterial;
+  gizmoEnd: THREE.MeshStandardMaterial;
+  dtuToolWarn: THREE.MeshStandardMaterial;
+  dtuLimitWarn: THREE.MeshStandardMaterial;
   hitInvisible: THREE.MeshBasicMaterial;
   floorMat: THREE.MeshStandardMaterial;
   floorTex: THREE.CanvasTexture;
@@ -304,6 +315,48 @@ export function createPlumbingMaterials(maxAnisotropy: number): PlumbingMaterial
       emissiveIntensity: 0.25,
       metalness: 0.2,
       roughness: 0.35,
+    }),
+    gizmoRing: new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.65,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    }),
+    gizmoKnob: new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.55,
+      metalness: 0.2,
+      roughness: 0.25,
+    }),
+    gizmoBend: new THREE.MeshStandardMaterial({
+      color: 0x0ea5e9,
+      emissive: 0x0284c7,
+      emissiveIntensity: 0.5,
+      metalness: 0.15,
+      roughness: 0.25,
+    }),
+    gizmoEnd: new THREE.MeshStandardMaterial({
+      color: 0x10b981,
+      emissive: 0x059669,
+      emissiveIntensity: 0.5,
+      metalness: 0.15,
+      roughness: 0.25,
+    }),
+    dtuToolWarn: new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.22,
+      metalness: 0.08,
+      roughness: 0.45,
+    }),
+    dtuLimitWarn: new THREE.MeshStandardMaterial({
+      color: 0xef4444,
+      emissive: 0xdc2626,
+      emissiveIntensity: 0.35,
+      metalness: 0.08,
+      roughness: 0.45,
     }),
     hitInvisible: new THREE.MeshBasicMaterial({
       visible: false,
@@ -449,11 +502,15 @@ export function buildPlacementMesh(
   }
 
   if (node.kind === 'tube') {
-    const len = Math.max(0.15, Number(node.lengthM) || 1);
     const finish = node.finish || 'gaine';
-    const local = new THREE.Group();
-
+    const dtuMat =
+      placement.curveDtuStatus === 'limit'
+        ? mats.dtuLimitWarn
+        : placement.curveDtuStatus === 'tool_required'
+        ? mats.dtuToolWarn
+        : null;
     const baseMat =
+      dtuMat ||
       accentMat ||
       (finish === 'isole'
         ? mats.insulation
@@ -467,6 +524,79 @@ export function buildPlacementMesh(
 
     const tubeRadius =
       finish === 'isole' ? r * 1.65 : finish === 'gaine' ? r * 1.25 : r;
+
+    // Curved Quadratic Bézier tube when user bends the pipe with the mouse
+    if (placement.curveControl) {
+      const p0 = new THREE.Vector3(0, 0, 0);
+      const p1 = new THREE.Vector3(
+        placement.curveControl.x - start.x,
+        placement.curveControl.y - start.y,
+        placement.curveControl.z - start.z
+      );
+      const p2 = new THREE.Vector3(
+        placement.end.x - start.x,
+        placement.end.y - start.y,
+        placement.end.z - start.z
+      );
+      const curve = new THREE.QuadraticBezierCurve3(p0, p1, p2);
+      const metrics = evaluateTubeCurve(start, placement.end, placement.curveControl, node.diameter);
+      const tubularSegs = Math.min(48, Math.max(20, Math.round(metrics.arcLengthM * 18)));
+      const tubeGeo = new THREE.TubeGeometry(curve, tubularSegs, tubeRadius, 16, false);
+      const tubeMesh = new THREE.Mesh(tubeGeo, baseMat);
+      group.add(tubeMesh);
+
+      if (finish === 'gaine') {
+        const ribCount = Math.min(34, Math.max(5, Math.floor(metrics.arcLengthM * 5)));
+        const ribGeo = new THREE.TorusGeometry(tubeRadius * 1.04, tubeRadius * 0.08, 6, 14);
+        const ribMesh = new THREE.InstancedMesh(ribGeo, baseMat, ribCount);
+        const dummy = new THREE.Object3D();
+        for (let i = 0; i < ribCount; i++) {
+          const t = 0.06 + (i / Math.max(1, ribCount - 1)) * 0.88;
+          const pt = curve.getPoint(t);
+          const tan = curve.getTangent(t).normalize();
+          dummy.position.copy(pt);
+          dummy.quaternion.copy(quatFromVec({ x: tan.x, y: tan.y, z: tan.z }));
+          dummy.rotateX(Math.PI / 2);
+          dummy.updateMatrix();
+          ribMesh.setMatrixAt(i, dummy.matrix);
+        }
+        ribMesh.instanceMatrix.needsUpdate = true;
+        ribMesh.computeBoundingSphere();
+        group.add(ribMesh);
+      }
+
+      const cStart = new THREE.Group();
+      addCrimpCollar(cStart, r, 0.032, mats);
+      cStart.quaternion.copy(quatFromVec(metrics.startTangent));
+      group.add(cStart);
+
+      const cEnd = new THREE.Group();
+      addCrimpCollar(cEnd, r, 0.032, mats);
+      cEnd.quaternion.copy(quatFromVec(metrics.endTangent));
+      cEnd.position
+        .copy(p2)
+        .add(
+          new THREE.Vector3(
+            -metrics.endTangent.x * 0.064,
+            -metrics.endTangent.y * 0.064,
+            -metrics.endTangent.z * 0.064
+          )
+        );
+      group.add(cEnd);
+
+      group.position.set(start.x, start.y, start.z);
+      tagNode(group, node.id);
+      return group;
+    }
+
+    // Straight tube aligned exactly along chord vector (start -> end)
+    const chordVec = {
+      x: placement.end.x - start.x,
+      y: placement.end.y - start.y,
+      z: placement.end.z - start.z,
+    };
+    const len = Math.max(0.12, Math.hypot(chordVec.x, chordVec.y, chordVec.z));
+    const local = new THREE.Group();
 
     const mainCyl = new THREE.Mesh(
       new THREE.CylinderGeometry(tubeRadius, tubeRadius, Math.max(0.04, len - 0.06), 20),
@@ -498,7 +628,7 @@ export function buildPlacementMesh(
     addCrimpCollar(local, r, len - 0.032, mats);
 
     local.quaternion.copy(
-      placement.outVec ? quatFromVec(placement.outVec) : quatFromDir(outDir)
+      placement.outVec ? quatFromVec(placement.outVec) : quatFromVec(chordVec)
     );
     group.position.set(start.x, start.y, start.z);
     group.add(local);
@@ -575,7 +705,7 @@ export function buildPlacementMesh(
     boss.position.copy(center);
     group.add(boss);
 
-    // Perpendicular branch barrel
+    // Perpendicular branch barrel aligned to exact continuous branch dirVec
     const br = new THREE.Group();
     const brCyl = new THREE.Mesh(
       new THREE.CylinderGeometry(rBranch * 1.18, rBranch * 1.18, arm, 16),
@@ -584,7 +714,8 @@ export function buildPlacementMesh(
     brCyl.position.y = arm / 2;
     br.add(brCyl);
     addCrimpCollar(br, rBranch, arm - 0.032, mats);
-    br.quaternion.copy(quatFromDir(branchDir));
+    const branchVec = placement.ports[1]?.dirVec || DIR_VEC[branchDir];
+    br.quaternion.copy(quatFromVec(branchVec));
     br.position.copy(center);
     group.add(br);
 
@@ -627,6 +758,9 @@ export function buildPlacementMesh(
     local.quaternion.copy(
       placement.outVec ? quatFromVec(placement.outVec) : quatFromDir(outDir)
     );
+    if (typeof node.rollAngleDeg === 'number' && Number.isFinite(node.rollAngleDeg)) {
+      local.rotateY((normalizeAngleDeg(node.rollAngleDeg) * Math.PI) / 180);
+    }
     group.position.set(start.x, start.y, start.z);
     group.add(local);
     tagNode(group, node.id);
@@ -636,8 +770,10 @@ export function buildPlacementMesh(
   if (node.kind === 'collecteur') {
     const ways = Math.max(2, Math.min(8, Math.round(node.ways || 4)));
     const outletDir = resolveCollectorOutletDir(inDir, node.outletDir);
-    const vIn = dirToVec(inDir);
-    const vOut = dirToVec(outletDir);
+    const vIn = toThreeVec(placement.inVec, inDir);
+    const vOut = toThreeVec(placement.outVec, outletDir);
+    const qIn = quatFromVec({ x: vIn.x, y: vIn.y, z: vIn.z });
+    const qOut = quatFromVec({ x: vOut.x, y: vOut.y, z: vOut.z });
     const firstStation = FITTING_LENGTH.collecteurInlet;
     const pitch = FITTING_LENGTH.collecteurPortPitch;
     const inletGender = node.collectorInletGender || 'femelle';
@@ -672,10 +808,10 @@ export function buildPlacementMesh(
         inlet.add(ring);
       }
     }
-    inlet.quaternion.copy(quatFromDir(inDir));
+    inlet.quaternion.copy(qIn);
     group.add(inlet);
 
-    // Heavy forged brass manifold bar running along `inDir`
+    // Heavy forged brass manifold bar running along `inVec`
     const barGroup = new THREE.Group();
     const barMesh = new THREE.Mesh(
       new THREE.BoxGeometry(0.11, barLen, 0.11),
@@ -715,7 +851,7 @@ export function buildPlacementMesh(
       innerRecess.position.y = barLen / 2 + 0.051;
       barGroup.add(innerRecess);
     }
-    barGroup.quaternion.copy(quatFromDir(inDir));
+    barGroup.quaternion.copy(qIn);
     barGroup.position.copy(barCenter);
     group.add(barGroup);
 
@@ -724,11 +860,11 @@ export function buildPlacementMesh(
       new THREE.BoxGeometry(0.024, barLen + 0.04, 0.045),
       mats.steel
     );
-    bracket.quaternion.copy(quatFromDir(inDir));
+    bracket.quaternion.copy(qIn);
     bracket.position.copy(barCenter).add(vOut.clone().multiplyScalar(-0.078));
     group.add(bracket);
 
-    // Individual outlet ports (1..N) exiting perpendicularly along `outletDir`
+    // Individual outlet ports (1..N) exiting perpendicularly along exact continuous `vOut`
     const leverMat = node.water === 'c' ? mats.valveRed : mats.valveBlue;
 
     for (let w = 0; w < ways; w++) {
@@ -761,7 +897,7 @@ export function buildPlacementMesh(
         pGroup.add(miniHandle);
       }
 
-      pGroup.quaternion.copy(quatFromDir(outletDir));
+      pGroup.quaternion.copy(qOut);
       pGroup.position.copy(portBase);
       group.add(pGroup);
     }
@@ -1131,7 +1267,9 @@ export function buildPortMarkerMesh(
     g.add(dot);
   }
 
-  g.quaternion.copy(quatFromDir(port.dir));
+  g.quaternion.copy(
+    port.dirVec ? quatFromVec(port.dirVec) : quatFromDir(port.dir)
+  );
   g.position.set(port.pos.x, port.pos.y, port.pos.z);
 
   g.traverse((c) => {
@@ -1143,10 +1281,203 @@ export function buildPortMarkerMesh(
   return g;
 }
 
+/**
+ * Interactive 3D mouse drag handles for the currently selected piece:
+ * - Fittings ('coude', 'te', 'collecteur', 'vanne'): circular 360° rotation ring + amber drag knob around flow axis.
+ * - Tubes ('tube'): midpoint bend handle (drag to curve respecting DTU radius) + endpoint handle (drag to move end anywhere).
+ */
+export function buildGizmoHandlesMesh(
+  placement: ComputedPlacement,
+  mats: PlumbingMaterialLib
+): THREE.Group | null {
+  const { node, start, end, inDir } = placement;
+  const g = new THREE.Group();
+
+  if (node.kind === 'tube') {
+    const p0 = new THREE.Vector3(start.x, start.y, start.z);
+    const p2 = new THREE.Vector3(end.x, end.y, end.z);
+    const mid = p0.clone().add(p2).multiplyScalar(0.5);
+    const curveMid = placement.curveControl
+      ? new THREE.QuadraticBezierCurve3(
+          p0,
+          new THREE.Vector3(
+            placement.curveControl.x,
+            placement.curveControl.y,
+            placement.curveControl.z
+          ),
+          p2
+        ).getPoint(0.5)
+      : mid.clone();
+
+    // Bend handle at pipe midpoint (sky blue sphere — grab to curve!)
+    const bendGroup = new THREE.Group();
+    bendGroup.position.copy(curveMid);
+    const bendSphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.085, 16, 12),
+      placement.curveDtuStatus === 'limit'
+        ? mats.dtuLimitWarn
+        : placement.curveDtuStatus === 'tool_required'
+        ? mats.dtuToolWarn
+        : mats.gizmoBend
+    );
+    bendGroup.add(bendSphere);
+    const bendRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.125, 0.012, 8, 22),
+      mats.gizmoRing
+    );
+    bendGroup.add(bendRing);
+    const bendHit = new THREE.Mesh(
+      new THREE.SphereGeometry(0.18, 10, 8),
+      mats.hitInvisible
+    );
+    bendGroup.add(bendHit);
+    bendGroup.traverse((c) => {
+      c.userData.gizmoType = 'bend';
+      c.userData.nodeId = node.id;
+    });
+    g.add(bendGroup);
+
+    // Subtle dashed-feel guide line from chord midpoint to curve apex when bent
+    if (curveMid.distanceTo(mid) > 0.03) {
+      const lineGeo = new THREE.BufferGeometry().setFromPoints([mid, curveMid]);
+      const line = new THREE.Line(
+        lineGeo,
+        new THREE.LineBasicMaterial({ color: 0x0284c7, transparent: true, opacity: 0.65 })
+      );
+      g.add(line);
+    }
+
+    // Endpoint drag handle at tube tip (emerald octahedron — grab to place endpoint!)
+    const endGroup = new THREE.Group();
+    endGroup.position.copy(p2);
+    const endOct = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.095, 0),
+      mats.gizmoEnd
+    );
+    endGroup.add(endOct);
+    const endHit = new THREE.Mesh(
+      new THREE.SphereGeometry(0.19, 10, 8),
+      mats.hitInvisible
+    );
+    endGroup.add(endHit);
+    endGroup.traverse((c) => {
+      c.userData.gizmoType = 'endpoint';
+      c.userData.nodeId = node.id;
+    });
+    g.add(endGroup);
+
+    return g;
+  }
+
+  if (
+    node.kind === 'coude' ||
+    node.kind === 'te' ||
+    node.kind === 'collecteur' ||
+    node.kind === 'vanne'
+  ) {
+    const uIn = placement.inVec || DIR_VEC[inDir];
+    const centerDist =
+      node.kind === 'coude'
+        ? FITTING_LENGTH.coudeArm
+        : node.kind === 'te'
+        ? FITTING_LENGTH.teArm
+        : node.kind === 'vanne'
+        ? FITTING_LENGTH.vanne / 2
+        : FITTING_LENGTH.collecteurInlet + 0.14;
+    const center = new THREE.Vector3(
+      start.x + uIn.x * centerDist,
+      start.y + uIn.y * centerDist,
+      start.z + uIn.z * centerDist
+    );
+
+    const ringRadius = node.kind === 'collecteur' ? 0.34 : 0.28;
+    const ringGroup = new THREE.Group();
+    ringGroup.position.copy(center);
+    ringGroup.quaternion.copy(quatFromVec(uIn));
+
+    const ringMesh = new THREE.Mesh(
+      new THREE.TorusGeometry(ringRadius, 0.011, 8, 40),
+      mats.gizmoRing
+    );
+    // Torus lies in XY plane by default; align normal (+Z) with +Y (local flow axis)
+    ringMesh.rotation.x = Math.PI / 2;
+    ringGroup.add(ringMesh);
+    g.add(ringGroup);
+
+    // Current angle around incoming flow vector
+    let deg = 0;
+    if (node.kind === 'coude') {
+      deg =
+        typeof node.elbowAngleDeg === 'number'
+          ? normalizeAngleDeg(node.elbowAngleDeg)
+          : angleFromDirKey(uIn, node.dir);
+    } else if (node.kind === 'te') {
+      deg =
+        typeof node.branchAngleDeg === 'number'
+          ? normalizeAngleDeg(node.branchAngleDeg)
+          : angleFromDirKey(uIn, node.branchDir || '+y');
+    } else if (node.kind === 'collecteur') {
+      const fb = resolveCollectorOutletDir(inDir, node.outletDir);
+      deg =
+        typeof node.outletAngleDeg === 'number'
+          ? normalizeAngleDeg(node.outletAngleDeg)
+          : angleFromDirKey(uIn, fb);
+    } else {
+      deg = typeof node.rollAngleDeg === 'number' ? normalizeAngleDeg(node.rollAngleDeg) : 0;
+    }
+
+    const dirVec = elbowOutVecFromAngle(uIn, deg);
+    const knobPos = new THREE.Vector3(
+      center.x + dirVec.x * ringRadius,
+      center.y + dirVec.y * ringRadius,
+      center.z + dirVec.z * ringRadius
+    );
+
+    // Small spoke connecting fitting axis to draggable knob
+    const spokeGeo = new THREE.BufferGeometry().setFromPoints([center, knobPos]);
+    const spoke = new THREE.Line(
+      spokeGeo,
+      new THREE.LineBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.7 })
+    );
+    g.add(spoke);
+
+    const knobGroup = new THREE.Group();
+    knobGroup.position.copy(knobPos);
+    const knob = new THREE.Mesh(
+      new THREE.SphereGeometry(0.068, 16, 12),
+      mats.gizmoKnob
+    );
+    knobGroup.add(knob);
+    const hit = new THREE.Mesh(
+      new THREE.SphereGeometry(0.16, 10, 8),
+      mats.hitInvisible
+    );
+    knobGroup.add(hit);
+    knobGroup.traverse((c) => {
+      c.userData.gizmoType = 'rotate';
+      c.userData.nodeId = node.id;
+    });
+    g.add(knobGroup);
+
+    // Store frame basis so pointermove can smoothly read exact angle
+    g.userData.frame = getElbowFrame(uIn);
+    return g;
+  }
+
+  return null;
+}
+
 export function disposeObjectTree(root: THREE.Object3D) {
   root.traverse((obj) => {
-    if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh) {
+    if (
+      obj instanceof THREE.Mesh ||
+      obj instanceof THREE.InstancedMesh ||
+      obj instanceof THREE.Line
+    ) {
       obj.geometry.dispose();
+    }
+    if (obj instanceof THREE.Line && obj.material instanceof THREE.Material) {
+      obj.material.dispose();
     }
   });
 }
