@@ -6,12 +6,17 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardList,
+  CornerDownRight,
+  Flame,
+  GitBranch,
   Layers,
   Link2,
   MoreHorizontal,
   Plus,
   RotateCcw,
+  Scissors,
   ShoppingCart,
+  ToggleRight,
   Trash2,
   Undo2,
   X,
@@ -52,6 +57,8 @@ import {
   getRelativeDirOptions,
   connectPipesToCollector,
   groupValvesIntoCollector,
+  InsertOnTubeKind,
+  insertNodeOnTube,
   nearestDirKey,
   normalizeAngleDeg,
   oppositeDir,
@@ -119,6 +126,15 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const [blankStart, setBlankStart] = useState<StartFixtureType>('compteur_m_20_27');
   const [blankDia, setBlankDia] = useState<BuilderDiameter>('26');
   const [blankWater, setBlankWater] = useState<WaterType>('f');
+  const [tubeMenu, setTubeMenu] = useState<{
+    x: number;
+    y: number;
+    tubeId: string;
+    t: number;
+    distanceM: number;
+    totalLen: number;
+    diameter: BuilderDiameter;
+  } | null>(null);
 
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneGroupRef = useRef<THREE.Group | null>(null);
@@ -128,6 +144,10 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const setCamGoalRef = useRef<((pos: THREE.Vector3, target: THREE.Vector3) => void) | null>(null);
   const focusSelectedRef = useRef<(() => void)>(() => {});
   const onPickRef = useRef<(nodeId: string | null, portKey: string | null, additive?: boolean) => void>(() => {});
+  const onTubeContextMenuRef = useRef<
+    (clientX: number, clientY: number, node: BuilderNode, t: number) => void
+  >(() => {});
+  const onCloseTubeMenuRef = useRef<() => void>(() => {});
   const networkRef = useRef(network);
   const layoutRef = useRef<ReturnType<typeof computeBuilderLayout> | null>(null);
   const onChangeNetworkRef = useRef(onChangeNetwork);
@@ -138,6 +158,34 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   pushHistoryRef.current = (snapshot: BuilderNetwork) => {
     setHistory((prev) => [...prev.slice(-39), snapshot]);
   };
+  onCloseTubeMenuRef.current = () => {
+    setTubeMenu(null);
+  };
+  onTubeContextMenuRef.current = (clientX, clientY, node, t) => {
+    const mount = mountRef.current;
+    if (!mount) return;
+    const rect = mount.getBoundingClientRect();
+    const menuW = 224;
+    const menuH = 316;
+    const localX = Math.max(8, Math.min(rect.width - menuW - 8, clientX - rect.left));
+    const localY = Math.max(8, Math.min(rect.height - menuH - 8, clientY - rect.top));
+    const totalLen = Math.max(0.16, Number(node.lengthM) || 1);
+    const minSeg = Math.min(0.12, totalLen * 0.25);
+    const distanceM = Math.max(
+      minSeg,
+      Math.min(totalLen - minSeg, Math.round(totalLen * t * 100) / 100)
+    );
+    setShowMoreMenu(false);
+    setTubeMenu({
+      x: localX,
+      y: localY,
+      tubeId: node.id,
+      t,
+      distanceM,
+      totalLen,
+      diameter: node.diameter,
+    });
+  };
 
   const resetTransientState = useCallback(() => {
     setHistory([]);
@@ -147,6 +195,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     setRouteTargetKey('');
     setTargetCollectorId('');
     setRouteNotice(null);
+    setTubeMenu(null);
   }, []);
 
   // When parent resets network to empty (e.g., global "Repartir de 0"), clear 3D local UI state cleanly
@@ -268,6 +317,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setShowMoreMenu(false);
+        setTubeMenu(null);
         setSelectedNodeIds([]);
         setEditingNode(false);
         return;
@@ -489,6 +539,8 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     const camDir = new THREE.Vector3();
     let downX = 0;
     let downY = 0;
+    let rightDownX = 0;
+    let rightDownY = 0;
     let activeDrag:
       | null
       | {
@@ -521,6 +573,12 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     const onPointerDown = (e: PointerEvent) => {
       downX = e.clientX;
       downY = e.clientY;
+      if (e.button === 2) {
+        rightDownX = e.clientX;
+        rightDownY = e.clientY;
+        return;
+      }
+      onCloseTubeMenuRef.current();
       if (e.button !== 0 || e.ctrlKey || e.metaKey) return;
 
       updatePointer(e);
@@ -863,9 +921,78 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       setDragHud(null);
     };
 
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+
+    const onWheel = () => {
+      onCloseTubeMenuRef.current();
+    };
+
     const onPointerUp = (e: PointerEvent) => {
       if (activeDrag) {
         endGizmoDrag();
+        return;
+      }
+      if (e.button === 2) {
+        if (Math.hypot(e.clientX - rightDownX, e.clientY - rightDownY) <= 6) {
+          updatePointer(e);
+          raycaster.setFromCamera(pointer, camera);
+          const hits = raycaster.intersectObjects(modelGroup.children, true);
+          const pieceHit = hits.find(
+            (h) =>
+              typeof h.object.userData?.nodeId === 'string' &&
+              typeof h.object.userData?.portKey !== 'string'
+          );
+          const nodeId =
+            typeof pieceHit?.object.userData?.nodeId === 'string'
+              ? pieceHit.object.userData.nodeId
+              : null;
+          if (pieceHit && nodeId && layoutRef.current) {
+            const pl = layoutRef.current.byId.get(nodeId);
+            if (pl && pl.node.kind === 'tube') {
+              const pt = pieceHit.point;
+              let t = 0.5;
+              if (pl.curveControl) {
+                const p0 = pl.start;
+                const p1 = pl.curveControl;
+                const p2 = pl.end;
+                let bestDistSq = Infinity;
+                let bestS = 0.5;
+                const samples = 24;
+                for (let i = 0; i <= samples; i++) {
+                  const s = i / samples;
+                  const oms = 1 - s;
+                  const bx = oms * oms * p0.x + 2 * oms * s * p1.x + s * s * p2.x;
+                  const by = oms * oms * p0.y + 2 * oms * s * p1.y + s * s * p2.y;
+                  const bz = oms * oms * p0.z + 2 * oms * s * p1.z + s * s * p2.z;
+                  const dSq = (pt.x - bx) ** 2 + (pt.y - by) ** 2 + (pt.z - bz) ** 2;
+                  if (dSq < bestDistSq) {
+                    bestDistSq = dSq;
+                    bestS = s;
+                  }
+                }
+                t = bestS;
+              } else {
+                const dx = pl.end.x - pl.start.x;
+                const dy = pl.end.y - pl.start.y;
+                const dz = pl.end.z - pl.start.z;
+                const lenSq = dx * dx + dy * dy + dz * dz;
+                if (lenSq > 1e-8) {
+                  t =
+                    ((pt.x - pl.start.x) * dx +
+                      (pt.y - pl.start.y) * dy +
+                      (pt.z - pl.start.z) * dz) /
+                    lenSq;
+                }
+              }
+              t = Math.max(0.1, Math.min(0.9, t));
+              onTubeContextMenuRef.current(e.clientX, e.clientY, pl.node, t);
+              return;
+            }
+          }
+        }
+        onCloseTubeMenuRef.current();
         return;
       }
       if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
@@ -989,6 +1116,8 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
     renderer.domElement.addEventListener('pointercancel', endGizmoDrag);
+    renderer.domElement.addEventListener('contextmenu', onContextMenu);
+    renderer.domElement.addEventListener('wheel', onWheel, { passive: true });
     renderer.domElement.addEventListener('dblclick', onDblClick);
     window.addEventListener('keydown', onFlyKeyDown);
     window.addEventListener('keyup', onFlyKeyUp);
@@ -1019,6 +1148,8 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       renderer.domElement.removeEventListener('pointercancel', endGizmoDrag);
+      renderer.domElement.removeEventListener('contextmenu', onContextMenu);
+      renderer.domElement.removeEventListener('wheel', onWheel);
       renderer.domElement.removeEventListener('dblclick', onDblClick);
       window.removeEventListener('keydown', onFlyKeyDown);
       window.removeEventListener('keyup', onFlyKeyUp);
@@ -1268,6 +1399,25 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       // Automatically jump to the new piece's first outlet port so user can chain seamlessly!
       setActivePortKey(`${id}:0`);
     }
+  };
+
+  // Splice a fitting or split inline on a tube at the right-clicked position
+  const handleInsertOnTube = (kind: InsertOnTubeKind) => {
+    if (!tubeMenu) return;
+    const res = insertNodeOnTube(network, tubeMenu.tubeId, tubeMenu.t, kind);
+    setTubeMenu(null);
+    if (!res) return;
+    commitNetwork(res.nextNetwork);
+    setSelectedNodeIds([res.insertedId]);
+    setEditingNode(true);
+    setDockOpen(true);
+    if (res.activePortKey) {
+      setActivePortKey(res.activePortKey);
+    }
+    if (kind === 'chauffe_eau') {
+      setWaterType('c');
+    }
+    setRouteNotice(`${res.label} inséré à ${res.distanceM.toFixed(2).replace('.', ',')} m`);
   };
 
   // Waiting dual-water fixture inlets matching the currently active port's water circuit, sorted closest-first
@@ -1632,11 +1782,60 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
           type="button"
           onClick={focusSelected}
           className="px-2 py-1 text-[11px] font-medium text-[#174A86] hover:bg-sky-50 rounded-md cursor-pointer transition-colors"
-          title="Centrer la caméra sur la pièce sélectionnée (F) · Clic droit : déplacer · Double-clic : viser · Flèches/ZQSD : voler librement (E/C hauteur)"
+          title="Centrer la caméra sur la pièce sélectionnée (F) · Clic droit sur tube : insérer une pièce · Clic droit glissé : déplacer · Double-clic : viser · Flèches/ZQSD : voler librement (E/C hauteur)"
         >
           Viser
         </button>
       </div>
+
+      {/* Right-click context menu on a 3D pipe to splice fittings inline */}
+      {tubeMenu && (
+        <div
+          className="absolute z-30 w-56 bg-white border border-slate-200 rounded-lg shadow-lg overflow-hidden"
+          style={{ left: tubeMenu.x, top: tubeMenu.y }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 border-b border-slate-100">
+            <span className="text-[11px] font-semibold text-[#0F2F57] font-mono tabular-nums truncate">
+              À {tubeMenu.distanceM.toFixed(2).replace('.', ',')} m · Ø{tubeMenu.diameter}
+            </span>
+            <span className="text-[10px] text-slate-400 font-mono tabular-nums whitespace-nowrap">
+              /{tubeMenu.totalLen.toFixed(2).replace('.', ',')} m
+            </span>
+          </div>
+          <div className="py-1">
+            {(
+              [
+                { kind: 'vanne', label: 'Vanne d’arrêt', icon: ToggleRight, cls: 'text-emerald-600' },
+                { kind: 'te', label: 'Té (piquage)', icon: GitBranch, cls: 'text-[#174A86]' },
+                { kind: 'collecteur_3', label: 'Collecteur 3 voies', icon: Layers, cls: 'text-[#174A86]' },
+                { kind: 'collecteur_4', label: 'Collecteur 4 voies', icon: Layers, cls: 'text-[#174A86]' },
+                { kind: 'coude', label: 'Coude 90°', icon: CornerDownRight, cls: 'text-amber-600' },
+                { kind: 'chauffe_eau', label: 'Chauffe-eau (EF → EC)', icon: Flame, cls: 'text-red-500' },
+              ] as const
+            ).map(({ kind, label, icon: Icon, cls }) => (
+              <button
+                key={kind}
+                type="button"
+                onClick={() => handleInsertOnTube(kind)}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-50 hover:text-slate-900 cursor-pointer transition-colors"
+              >
+                <Icon className={`w-3.5 h-3.5 shrink-0 ${cls}`} />
+                <span>{label}</span>
+              </button>
+            ))}
+            <div className="my-1 border-t border-slate-100" />
+            <button
+              type="button"
+              onClick={() => handleInsertOnTube('split')}
+              className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-xs text-slate-600 hover:bg-slate-50 hover:text-slate-900 cursor-pointer transition-colors"
+            >
+              <Scissors className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+              <span>Couper le tube en 2</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Empty state overlay when the 3D network has been reset to 0 pieces */}
       {network.nodes.length === 0 && (

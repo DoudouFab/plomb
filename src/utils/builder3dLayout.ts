@@ -1951,6 +1951,213 @@ export function connectPipesToCollector(
   };
 }
 
+export type InsertOnTubeKind =
+  | 'vanne'
+  | 'te'
+  | 'collecteur_3'
+  | 'collecteur_4'
+  | 'coude'
+  | 'chauffe_eau'
+  | 'split';
+
+/**
+ * Splits a tube node at fraction `t` ∈ [0.1, 0.9] and optionally splices a fitting inline,
+ * keeping downstream children and any `connectsToFixture` link intact.
+ */
+export function insertNodeOnTube(
+  network: BuilderNetwork,
+  tubeId: string,
+  tFraction: number,
+  kind: InsertOnTubeKind
+): {
+  nextNetwork: BuilderNetwork;
+  insertedId: string;
+  activePortKey: string | null;
+  distanceM: number;
+  label: string;
+} | null {
+  const tubeIdx = network.nodes.findIndex((n) => n.id === tubeId && n.kind === 'tube');
+  if (tubeIdx === -1) return null;
+  const tube = network.nodes[tubeIdx];
+
+  const totalLen = Math.max(0.16, Number(tube.lengthM) || 1);
+  const t = Math.max(0.1, Math.min(0.9, Number.isFinite(tFraction) ? tFraction : 0.5));
+  const minSeg = Math.min(0.12, totalLen * 0.25);
+  const dist1 = Math.max(minSeg, Math.min(totalLen - minSeg, Math.round(totalLen * t * 100) / 100));
+  const dist2 = Math.max(0.05, Math.round((totalLen - dist1) * 100) / 100);
+
+  const stamp = Date.now().toString(36);
+  const t2Id = `b-sp-${stamp}-2`;
+  const inDir: DirKey = tube.dir || '+x';
+  const finish: TubeFinish = tube.finish || 'gaine';
+
+  const t1: BuilderNode = {
+    ...tube,
+    lengthM: dist1,
+    label: `Tube ${dist1} m Ø${tube.diameter}`,
+    bendOffset: undefined,
+    endOffset: undefined,
+    connectsToFixture: undefined,
+  };
+
+  let insertedNode: BuilderNode | null = null;
+  let t2ParentId = tube.id;
+  let t2ParentPort = 0;
+  let t2Dir: DirKey = inDir;
+  let t2Water: 'f' | 'c' = tube.water;
+  let activePortKey: string | null = null;
+  let insertedId = t2Id;
+  let insertedLabel = 'Coupe';
+
+  if (kind === 'vanne') {
+    const fid = `b-ins-${stamp}-v`;
+    insertedNode = {
+      id: fid,
+      parentId: tube.id,
+      parentPort: 0,
+      kind: 'vanne',
+      label: `Vanne d’arrêt Ø${tube.diameter}`,
+      water: tube.water,
+      diameter: tube.diameter,
+      dir: inDir,
+      fittingMode: tube.fittingMode || 'sertir',
+    };
+    t2ParentId = fid;
+    t2ParentPort = 0;
+    insertedId = fid;
+    insertedLabel = 'Vanne d’arrêt';
+  } else if (kind === 'te') {
+    const fid = `b-ins-${stamp}-t`;
+    const branchDir = perpendicularDirs(inDir)[0];
+    insertedNode = {
+      id: fid,
+      parentId: tube.id,
+      parentPort: 0,
+      kind: 'te',
+      label: `Té ${tube.diameter}×${tube.diameter}×${tube.diameter}`,
+      water: tube.water,
+      diameter: tube.diameter,
+      dir: inDir,
+      branchDir,
+      fittingMode: tube.fittingMode || 'sertir',
+    };
+    t2ParentId = fid;
+    t2ParentPort = 0;
+    insertedId = fid;
+    activePortKey = `${fid}:1`; // Jump directly to the new free branch outlet
+    insertedLabel = 'Té (piquage)';
+  } else if (kind === 'collecteur_3' || kind === 'collecteur_4') {
+    const ways = kind === 'collecteur_3' ? 3 : 4;
+    const fid = `b-ins-${stamp}-c`;
+    const outletDir = resolveCollectorOutletDir(inDir);
+    insertedNode = {
+      id: fid,
+      parentId: tube.id,
+      parentPort: 0,
+      kind: 'collecteur',
+      label: `Collecteur ${ways} voies M/F`,
+      water: tube.water,
+      diameter: tube.diameter,
+      dir: inDir,
+      outletDir,
+      collectorInletGender: 'femelle',
+      ways,
+      integratedValves: true,
+      fittingMode: tube.fittingMode || 'sertir',
+    };
+    // Continue main tube cleanly through the opposite axial port (index === ways), leaving all side ways free!
+    t2ParentId = fid;
+    t2ParentPort = ways;
+    insertedId = fid;
+    activePortKey = `${fid}:0`;
+    insertedLabel = `Collecteur ${ways} voies`;
+  } else if (kind === 'coude') {
+    const fid = `b-ins-${stamp}-e`;
+    const outDir = perpendicularDirs(inDir)[0];
+    const rel = getRelativeDirOptions(inDir).find((o) => o.key === outDir);
+    insertedNode = {
+      id: fid,
+      parentId: tube.id,
+      parentPort: 0,
+      kind: 'coude',
+      label: `Coude 90° ${rel ? rel.short : outDir}`,
+      water: tube.water,
+      diameter: tube.diameter,
+      dir: outDir,
+      elbowAngleDeg: angleFromDirKey(DIR_VEC[inDir], outDir),
+      fittingMode: tube.fittingMode || 'sertir',
+    };
+    t2ParentId = fid;
+    t2ParentPort = 0;
+    t2Dir = outDir;
+    insertedId = fid;
+    insertedLabel = 'Coude 90°';
+  } else if (kind === 'chauffe_eau') {
+    const fid = `b-ins-${stamp}-ce`;
+    insertedNode = {
+      id: fid,
+      parentId: tube.id,
+      parentPort: 0,
+      kind: 'raccord',
+      label: 'Chauffe-eau',
+      water: 'f',
+      diameter: tube.diameter,
+      dir: inDir,
+      terminalType: 'chauffe_eau',
+    };
+    t2ParentId = fid;
+    t2ParentPort = 0;
+    t2Dir = '-y'; // Hot outlet strictly exits underneath the tank bottom
+    t2Water = 'c';
+    insertedId = fid;
+    insertedLabel = 'Chauffe-eau (EF → EC)';
+  }
+
+  const t2: BuilderNode = {
+    id: t2Id,
+    parentId: t2ParentId,
+    parentPort: t2ParentPort,
+    kind: 'tube',
+    label: `Tube ${dist2} m Ø${tube.diameter}`,
+    water: t2Water,
+    diameter: tube.diameter,
+    lengthM: dist2,
+    dir: t2Dir,
+    finish,
+    fittingMode: tube.fittingMode,
+    ...(tube.connectsToFixture ? { connectsToFixture: tube.connectsToFixture } : {}),
+  };
+
+  // Re-parent downstream children that previously connected to `tube.id:0` onto `t2.id:0`
+  const nextNodes: BuilderNode[] = [];
+  network.nodes.forEach((n) => {
+    if (n.id === tube.id) {
+      nextNodes.push(t1);
+      if (insertedNode) nextNodes.push(insertedNode);
+      nextNodes.push(t2);
+      return;
+    }
+    if (n.parentId === tube.id && n.parentPort === 0) {
+      nextNodes.push({
+        ...n,
+        parentId: t2.id,
+        parentPort: 0,
+      });
+      return;
+    }
+    nextNodes.push(n);
+  });
+
+  return {
+    nextNetwork: { ...network, nodes: nextNodes },
+    insertedId,
+    activePortKey,
+    distanceM: dist1,
+    label: insertedLabel,
+  };
+}
+
+
 export function normalizeCatalogDiameter(d: BuilderDiameter): Diameter {
   if (d === '25') return '26';
   return d;
