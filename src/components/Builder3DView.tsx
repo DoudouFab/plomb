@@ -37,6 +37,7 @@ import {
   TERMINAL_FIXTURE_LABELS,
   TERMINAL_FIXTURE_SPEC,
   TerminalFixtureType,
+  Vec3Tuple,
   isDualWaterFixture,
 } from '../types/builder3d';
 import { MOUNTING_LABELS, OutletMounting, TubeFinish, WaterType } from '../types/plumbing';
@@ -56,6 +57,7 @@ import {
   getDescendantIds,
   getDtuBendLimits,
   getRelativeDirOptions,
+  hasFreeRot,
   connectPipesToCollector,
   connectTwoPorts,
   groupValvesIntoCollector,
@@ -104,6 +106,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [activePortKey, setActivePortKey] = useState<string | null>(null);
   const [freeInsertMode, setFreeInsertMode] = useState(false);
+  const [freeRot, setFreeRot] = useState<Vec3Tuple>({ x: 0, y: 0, z: 0 });
   const [linkMode, setLinkMode] = useState(false);
   const [linkPortKeys, setLinkPortKeys] = useState<string[]>([]);
   const [dockOpen, setDockOpen] = useState(true);
@@ -1438,6 +1441,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     const parentId = isFree ? null : activePort!.nodeId;
     const parentPort = isFree ? 0 : activePort!.portIndex;
     const freePos = isFree ? computeNextFreePos() : undefined;
+    const freeRotOpt = isFree && hasFreeRot(freeRot) ? { freeRot: { ...freeRot } } : {};
 
     const id = 'b-' + Date.now();
     let node: BuilderNode;
@@ -1449,6 +1453,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         parentId,
         parentPort,
         ...(freePos ? { freePos } : {}),
+        ...freeRotOpt,
         kind: 'tube',
         label: `Tube ${len} m Ø${tubeDia}`,
         water: waterType,
@@ -1474,6 +1479,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         parentId,
         parentPort,
         ...(freePos ? { freePos } : {}),
+        ...freeRotOpt,
         kind: 'coude',
         label: `Coude 90° ${formatElbowAngleShort(deg, inVec)}`,
         water: waterType,
@@ -1491,6 +1497,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         parentId,
         parentPort,
         ...(freePos ? { freePos } : {}),
+        ...freeRotOpt,
         kind: 'te',
         label: `Té ${tubeDia}×${brDia}×${tubeDia}`,
         water: waterType,
@@ -1505,6 +1512,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         parentId,
         parentPort,
         ...(freePos ? { freePos } : {}),
+        ...freeRotOpt,
         kind: 'vanne',
         label: `Vanne d’arrêt Ø${tubeDia}`,
         water: waterType,
@@ -1519,6 +1527,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         parentId,
         parentPort,
         ...(freePos ? { freePos } : {}),
+        ...freeRotOpt,
         kind: 'collecteur',
         label: `Collecteur ${ways} voies M/F`,
         water: waterType,
@@ -1538,6 +1547,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         parentId,
         parentPort,
         ...(freePos ? { freePos } : {}),
+        ...freeRotOpt,
         kind: 'raccord',
         label: customName || TERMINAL_FIXTURE_LABELS[termType],
         // Water heater inlet and groupe hydrophore outlet are always cold water (EF)
@@ -1678,8 +1688,12 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         ? ' (suit le tracé froid)'
         : ' (suit le tracé chaud)'
       : '';
+    const elbowSummary =
+      elbowCount === 0
+        ? 'courbe douce DTU · 0 coude'
+        : `${elbowCount} coude${elbowCount > 1 ? 's' : ''}`;
     setRouteNotice(
-      `Raccordé à ${chosen.label}${companionLabel} : ${totalMeters} m + ${elbowCount} coude${elbowCount > 1 ? 's' : ''}`
+      `Raccordé à ${chosen.label}${companionLabel} : ${totalMeters} m (${elbowSummary})`
     );
   };
 
@@ -1741,9 +1755,11 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     setLinkPortKeys([]);
     setLinkMode(false);
     if (res.lastId) setSelectedNodeIds([res.lastId]);
-    setRouteNotice(
-      `Sorties reliées : ${res.totalMeters} m + ${res.elbowCount} coude${res.elbowCount > 1 ? 's' : ''}`
-    );
+    const elbowSummary =
+      res.elbowCount === 0
+        ? 'courbe douce DTU · 0 coude'
+        : `${res.elbowCount} coude${res.elbowCount > 1 ? 's' : ''}`;
+    setRouteNotice(`Sorties reliées : ${res.totalMeters} m (${elbowSummary})`);
   };
 
   const handleDeleteSelected = () => {
@@ -2274,9 +2290,44 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                       </button>
                     </div>
                     {freeInsertMode ? (
-                      <span className="text-[11px] text-indigo-700 font-medium truncate">
-                        Placement indépendant (glissez le losange indigo pour déplacer)
-                      </span>
+                      <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                        <span className="hidden lg:inline text-[11px] text-indigo-700 font-medium truncate">
+                          Orientation (°)
+                        </span>
+                        {(['x', 'y', 'z'] as const).map((ax) => (
+                          <label
+                            key={ax}
+                            className="inline-flex items-center gap-0.5 text-[11px] text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded uppercase font-mono"
+                            title={`Rotation initiale autour de l’axe ${ax.toUpperCase()} en degrés`}
+                          >
+                            R{ax}
+                            <input
+                              type="number"
+                              step={15}
+                              value={freeRot[ax]}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                setFreeRot((prev) => ({
+                                  ...prev,
+                                  [ax]: ((Math.round(v) + 180) % 360 + 360) % 360 - 180,
+                                }));
+                              }}
+                              className="w-11 px-1 py-0 text-[11px] bg-white border border-indigo-200 rounded text-slate-900 text-right"
+                            />
+                          </label>
+                        ))}
+                        {hasFreeRot(freeRot) && (
+                          <button
+                            type="button"
+                            onClick={() => setFreeRot({ x: 0, y: 0, z: 0 })}
+                            className="text-[11px] text-indigo-600 hover:text-indigo-900 px-1 py-0.5 rounded hover:bg-indigo-100 cursor-pointer"
+                            title="Remettre la rotation initiale à 0°"
+                          >
+                            0°
+                          </button>
+                        )}
+                      </div>
                     ) : layout.openPorts.length === 0 ? (
                       <span className="text-xs text-amber-700 font-medium truncate">
                         Aucune sortie libre
@@ -2945,30 +2996,86 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
 
                 {!selectedNode.parentId && selectedNode.kind !== 'compteur' && (() => {
                   const pos = selectedNode.freePos || layout.byId.get(selectedNode.id)?.start || { x: 0, y: 0.45, z: 0 };
+                  const rot = selectedNode.freeRot || { x: 0, y: 0, z: 0 };
+                  const wrapDeg = (val: number) =>
+                    ((Math.round(val) + 180) % 360 + 360) % 360 - 180;
                   return (
-                    <div className="inline-flex items-center gap-1.5 text-[11px] text-indigo-700 bg-indigo-50 px-2 py-1 rounded-md">
-                      <span className="font-semibold">Libre</span>
-                      {(['x', 'y', 'z'] as const).map((ax) => (
-                        <label key={ax} className="inline-flex items-center gap-0.5 uppercase font-mono">
-                          {ax}
-                          <input
-                            type="number"
-                            step={0.1}
-                            value={Math.round(pos[ax] * 100) / 100}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
-                              if (!Number.isFinite(v)) return;
-                              handleUpdateSelected({
-                                freePos: {
-                                  ...pos,
-                                  [ax]: ax === 'y' ? Math.max(0.1, v) : v,
-                                },
-                              });
-                            }}
-                            className="w-12 px-1 py-0.5 text-[11px] bg-white border border-indigo-200 rounded text-slate-900 text-right"
-                          />
-                        </label>
-                      ))}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="inline-flex items-center gap-1.5 text-[11px] text-indigo-700 bg-indigo-50 px-2 py-1 rounded-md">
+                        <span className="font-semibold">Libre</span>
+                        {(['x', 'y', 'z'] as const).map((ax) => (
+                          <label key={ax} className="inline-flex items-center gap-0.5 uppercase font-mono">
+                            {ax}
+                            <input
+                              type="number"
+                              step={0.1}
+                              value={Math.round(pos[ax] * 100) / 100}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                handleUpdateSelected({
+                                  freePos: {
+                                    ...pos,
+                                    [ax]: ax === 'y' ? Math.max(0.1, v) : v,
+                                  },
+                                });
+                              }}
+                              className="w-12 px-1 py-0.5 text-[11px] bg-white border border-indigo-200 rounded text-slate-900 text-right"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      <div className="inline-flex items-center gap-1.5 text-[11px] text-indigo-700 bg-indigo-50 px-2 py-1 rounded-md">
+                        <span className="font-semibold">Rot (°)</span>
+                        {(['x', 'y', 'z'] as const).map((ax) => (
+                          <span key={ax} className="inline-flex items-center gap-0.5">
+                            <label className="inline-flex items-center gap-0.5 uppercase font-mono">
+                              {ax}
+                              <input
+                                type="number"
+                                step={15}
+                                value={Math.round(rot[ax])}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  if (!Number.isFinite(v)) return;
+                                  handleUpdateSelected({
+                                    freeRot: {
+                                      ...rot,
+                                      [ax]: wrapDeg(v),
+                                    },
+                                  });
+                                }}
+                                className="w-11 px-1 py-0.5 text-[11px] bg-white border border-indigo-200 rounded text-slate-900 text-right"
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateSelected({
+                                  freeRot: {
+                                    ...rot,
+                                    [ax]: wrapDeg(rot[ax] + 90),
+                                  },
+                                })
+                              }
+                              className="px-1 py-0.5 text-[10px] font-medium bg-white border border-indigo-200 rounded hover:bg-indigo-100 text-indigo-700 cursor-pointer"
+                              title={`Pivoter de +90° autour de l’axe ${ax.toUpperCase()}`}
+                            >
+                              +90
+                            </button>
+                          </span>
+                        ))}
+                        {hasFreeRot(rot) && (
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateSelected({ freeRot: { x: 0, y: 0, z: 0 } })}
+                            className="px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 hover:bg-indigo-100 rounded cursor-pointer"
+                            title="Réinitialiser la rotation à 0°"
+                          >
+                            0°
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })()}

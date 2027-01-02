@@ -10,6 +10,7 @@ import {
   Minus,
   MousePointer2,
   MoveHorizontal,
+  MoveVertical,
   PanelRightClose,
   PanelRightOpen,
   Plug,
@@ -22,6 +23,7 @@ import {
   Trash2,
   Type,
   Undo2,
+  Unlink,
   X,
   ZoomIn,
   ZoomOut,
@@ -69,8 +71,10 @@ interface SchemaEditorProps {
   onRestoreDefault: () => void;
   focusLineId: string | null;
   onClearFocusLine: () => void;
-  schemaSpacing?: number;
-  onChangeSchemaSpacing?: (next: number) => void;
+  schemaSpacingX?: number;
+  schemaSpacingY?: number;
+  schemaSpacingLinked?: boolean;
+  onChangeSchemaSpacing?: (nextX: number, nextY: number, linked?: boolean) => void;
 }
 
 const COLD_COLOR = '#174A86';
@@ -91,7 +95,9 @@ export const SchemaEditor: React.FC<SchemaEditorProps> = ({
   onRestoreDefault,
   focusLineId,
   onClearFocusLine,
-  schemaSpacing = 1,
+  schemaSpacingX = 1,
+  schemaSpacingY = 1,
+  schemaSpacingLinked = true,
   onChangeSchemaSpacing,
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -1034,40 +1040,157 @@ export const SchemaEditor: React.FC<SchemaEditorProps> = ({
             </button>
           </div>
 
-          {onChangeSchemaSpacing && (
-            <div
-              className="inline-flex items-center border border-slate-200 rounded-md bg-white overflow-hidden"
-              title="Espacement entre les éléments du schéma 2D"
-            >
-              <button
-                type="button"
-                onClick={() => onChangeSchemaSpacing(Math.max(0.65, Math.round((schemaSpacing - 0.15) * 100) / 100))}
-                className="p-1.5 text-slate-600 hover:bg-slate-50 cursor-pointer"
-                title="Rapprocher les éléments"
-                aria-label="Rapprocher les éléments"
-              >
-                <Minus className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeSchemaSpacing(1)}
-                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-mono tabular-nums text-slate-700 border-x border-slate-200 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-                title="Réinitialiser l’espacement à 100%"
-              >
-                <MoveHorizontal className="w-3 h-3 text-slate-400" />
-                {Math.round(schemaSpacing * 100)}%
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeSchemaSpacing(Math.min(2.2, Math.round((schemaSpacing + 0.15) * 100) / 100))}
-                className="p-1.5 text-slate-600 hover:bg-slate-50 cursor-pointer"
-                title="Espacer davantage les éléments"
-                aria-label="Espacer davantage les éléments"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
+          {onChangeSchemaSpacing && (() => {
+            const step = (v: number, delta: number) =>
+              Math.max(0.65, Math.min(3.5, Math.round((v + delta) * 100) / 100));
+            return (
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeSchemaSpacing(schemaSpacingX, schemaSpacingY, !schemaSpacingLinked)
+                  }
+                  className={`p-1.5 border rounded-md cursor-pointer transition-colors ${
+                    schemaSpacingLinked
+                      ? 'bg-slate-100 border-slate-300 text-slate-900'
+                      : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'
+                  }`}
+                  title={
+                    schemaSpacingLinked
+                      ? 'Espacement largeur / hauteur lié (cliquer pour dissocier)'
+                      : 'Espacement largeur / hauteur indépendant (cliquer pour lier)'
+                  }
+                  aria-label="Lier ou dissocier l’espacement largeur et hauteur"
+                >
+                  {schemaSpacingLinked ? (
+                    <Link2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <Unlink className="w-3.5 h-3.5" />
+                  )}
+                </button>
+
+                {schemaSpacingLinked ? (
+                  <div
+                    className="inline-flex items-center border border-slate-200 rounded-md bg-white overflow-hidden"
+                    title="Espacement global largeur et hauteur du schéma 2D (65% à 350%)"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nx = step(schemaSpacingX, -0.2);
+                        const ny = step(schemaSpacingY, -0.2);
+                        onChangeSchemaSpacing(nx, ny, true);
+                      }}
+                      className="p-1.5 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                      title="Rapprocher les éléments"
+                      aria-label="Rapprocher les éléments"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onChangeSchemaSpacing(1, 1, true)}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-xs font-mono tabular-nums text-slate-700 border-x border-slate-200 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                      title="Réinitialiser largeur et hauteur à 100%"
+                    >
+                      <MoveHorizontal className="w-3 h-3 text-slate-400" />
+                      {schemaSpacingX === schemaSpacingY
+                        ? `${Math.round(schemaSpacingX * 100)}%`
+                        : `${Math.round(schemaSpacingX * 100)}/${Math.round(schemaSpacingY * 100)}%`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nx = step(schemaSpacingX, 0.2);
+                        const ny = step(schemaSpacingY, 0.2);
+                        onChangeSchemaSpacing(nx, ny, true);
+                      }}
+                      className="p-1.5 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                      title="Espacer davantage les éléments"
+                      aria-label="Espacer davantage les éléments"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div
+                      className="inline-flex items-center border border-slate-200 rounded-md bg-white overflow-hidden"
+                      title="Espacement en largeur (L) du schéma 2D (65% à 350%)"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeSchemaSpacing(step(schemaSpacingX, -0.2), schemaSpacingY, false)
+                        }
+                        className="p-1.5 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                        title="Réduire l’espacement en largeur"
+                        aria-label="Réduire l’espacement en largeur"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChangeSchemaSpacing(1, schemaSpacingY, false)}
+                        className="inline-flex items-center gap-1 px-1.5 py-1 text-xs font-mono tabular-nums text-slate-700 border-x border-slate-200 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                        title="Réinitialiser la largeur à 100%"
+                      >
+                        <MoveHorizontal className="w-3 h-3 text-slate-400" />
+                        {Math.round(schemaSpacingX * 100)}%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeSchemaSpacing(step(schemaSpacingX, 0.2), schemaSpacingY, false)
+                        }
+                        className="p-1.5 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                        title="Augmenter l’espacement en largeur"
+                        aria-label="Augmenter l’espacement en largeur"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div
+                      className="inline-flex items-center border border-slate-200 rounded-md bg-white overflow-hidden"
+                      title="Espacement en hauteur (H) du schéma 2D (65% à 350%)"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeSchemaSpacing(schemaSpacingX, step(schemaSpacingY, -0.2), false)
+                        }
+                        className="p-1.5 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                        title="Réduire l’espacement en hauteur"
+                        aria-label="Réduire l’espacement en hauteur"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChangeSchemaSpacing(schemaSpacingX, 1, false)}
+                        className="inline-flex items-center gap-1 px-1.5 py-1 text-xs font-mono tabular-nums text-slate-700 border-x border-slate-200 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                        title="Réinitialiser la hauteur à 100%"
+                      >
+                        <MoveVertical className="w-3 h-3 text-slate-400" />
+                        {Math.round(schemaSpacingY * 100)}%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeSchemaSpacing(schemaSpacingX, step(schemaSpacingY, 0.2), false)
+                        }
+                        className="p-1.5 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                        title="Augmenter l’espacement en hauteur"
+                        aria-label="Augmenter l’espacement en hauteur"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })()}
 
           <button
             type="button"

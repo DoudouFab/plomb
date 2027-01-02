@@ -95,6 +95,41 @@ export function nearestDirKey(v: Vec3Tuple): DirKey {
   return v.z >= 0 ? '+z' : '-z';
 }
 
+export function hasFreeRot(r?: Vec3Tuple): boolean {
+  if (!r) return false;
+  return Math.abs(r.x) > 0.01 || Math.abs(r.y) > 0.01 || Math.abs(r.z) > 0.01;
+}
+
+/**
+ * Rotates a 3D vector using Euler angles in degrees with 'XYZ' order (matching Three.js
+ * `new THREE.Euler(rx, ry, rz, 'XYZ')`: M = Rx(rx) * Ry(ry) * Rz(rz)).
+ */
+export function rotateVecEulerDeg(v: Vec3Tuple, rotDeg: Vec3Tuple): Vec3Tuple {
+  const rx = (rotDeg.x * Math.PI) / 180;
+  const ry = (rotDeg.y * Math.PI) / 180;
+  const rz = (rotDeg.z * Math.PI) / 180;
+  const cx = Math.cos(rx), sx = Math.sin(rx);
+  const cy = Math.cos(ry), sy = Math.sin(ry);
+  const cz = Math.cos(rz), sz = Math.sin(rz);
+
+  // Rotate around Z
+  const x1 = v.x * cz - v.y * sz;
+  const y1 = v.x * sz + v.y * cz;
+  const z1 = v.z;
+
+  // Rotate around Y
+  const x2 = x1 * cy + z1 * sy;
+  const y2 = y1;
+  const z2 = -x1 * sy + z1 * cy;
+
+  // Rotate around X
+  return {
+    x: x2,
+    y: y2 * cx - z2 * sx,
+    z: y2 * sx + z2 * cx,
+  };
+}
+
 /**
  * Orthonormal clock-face frame perpendicular to any incoming unit flow vector:
  * - Horizontal pipe: 0° = ↑ Haut (+Y), 90° = → Droite, 180° = ↓ Bas (−Y), 270° = ← Gauche
@@ -926,7 +961,7 @@ export function computeBuilderLayout(network: BuilderNetwork): {
     depth: number,
     inVecParam?: Vec3Tuple
   ) => {
-    const inVec = inVecParam ? normalizeVec(inVecParam) : DIR_VEC[inDir];
+    let inVec = inVecParam ? normalizeVec(inVecParam) : DIR_VEC[inDir];
     let end: Vec3Tuple = start;
     let outDir: DirKey = node.dir || inDir;
     let outVec: Vec3Tuple = inVec;
@@ -1238,6 +1273,46 @@ export function computeBuilderLayout(network: BuilderNetwork): {
       });
     }
 
+    // Apply 3-axis Euler orientation on detached root pieces BEFORE recursing into children.
+    // Save the unrotated snapshot in `baseLocal` so Three.js can pivot the mesh cleanly once.
+    let baseLocal: ComputedPlacement['baseLocal'];
+    if (!node.parentId && hasFreeRot(node.freeRot)) {
+      const rot = node.freeRot!;
+      const rotateAroundStart = (pt: Vec3Tuple): Vec3Tuple => {
+        const rel = rotateVecEulerDeg(
+          { x: pt.x - start.x, y: pt.y - start.y, z: pt.z - start.z },
+          rot
+        );
+        return { x: start.x + rel.x, y: start.y + rel.y, z: start.z + rel.z };
+      };
+      baseLocal = {
+        end: { ...end },
+        inDir,
+        outDir,
+        inVec: { ...inVec },
+        outVec: { ...outVec },
+        ...(curveControl ? { curveControl: { ...curveControl } } : {}),
+      };
+      end = rotateAroundStart(end);
+      inVec = normalizeVec(rotateVecEulerDeg(inVec, rot));
+      outVec = normalizeVec(rotateVecEulerDeg(outVec, rot));
+      inDir = nearestDirKey(inVec);
+      outDir = nearestDirKey(outVec);
+      if (curveControl) {
+        curveControl = rotateAroundStart(curveControl);
+      }
+      for (let i = 0; i < ports.length; i++) {
+        const p = ports[i];
+        const rDirVec = normalizeVec(rotateVecEulerDeg(p.dirVec || DIR_VEC[p.dir], rot));
+        ports[i] = {
+          ...p,
+          pos: rotateAroundStart(p.pos),
+          dirVec: rDirVec,
+          dir: nearestDirKey(rDirVec),
+        };
+      }
+    }
+
     const placement: ComputedPlacement = {
       node,
       start,
@@ -1246,6 +1321,7 @@ export function computeBuilderLayout(network: BuilderNetwork): {
       outDir,
       inVec,
       outVec,
+      ...(baseLocal ? { baseLocal } : {}),
       ...(curveControl ? { curveControl } : {}),
       ...(curveMinRadiusM !== undefined ? { curveMinRadiusM } : {}),
       ...(curveArcLengthM !== undefined ? { curveArcLengthM } : {}),
@@ -1479,10 +1555,11 @@ function buildOffsetCompanionPolyline(
 }
 
 /**
- * Generates an orthogonal 3D sequence of real tube + 90° elbow nodes routing from `sourcePort`
- * directly to a dual-water fixture's waiting inlet `targetPort`.
- * By default, follows the fixture's companion cold/hot pipe path in parallel as far as possible
- * before peeling off toward the water heater / collector.
+ * Generates an optimal 3D sequence of multicouche tubes (curved when DTU-valid for slight
+ * angular differences or small offsets) and minimal 90° elbows routing from `sourcePort`
+ * directly to a waiting inlet `targetPort`.
+ * Compares all 6 axis permutations and any companion branch polyline using a unified
+ * shortest-path + fewest-elbows + anti-"coude sur coude" score.
  */
 export function buildAutoRouteNodes(
   sourcePort: PortPlacement,
@@ -1497,6 +1574,15 @@ export function buildAutoRouteNodes(
   const water = targetPort.water;
   const target = targetPort.pos;
   const start = sourcePort.pos;
+  const baseStamp = Date.now().toString(36);
+  const srcU = normalizeVec(sourcePort.dirVec || DIR_VEC[sourcePort.dir]);
+  const dstU = normalizeVec(targetPort.dirVec || DIR_VEC[targetPort.dir]);
+  // Dual-water fixture targets store `inVec` (flow direction INTO the fixture).
+  // Detached inlets (`portIndex === -1`) and outlet ports store an outward normal pointing TOWARD the incoming pipe.
+  const desiredEndTangent: Vec3Tuple =
+    targetPort.role === 'fixture_target' && targetPort.portIndex >= 0
+      ? dstU
+      : { x: -dstU.x, y: -dstU.y, z: -dstU.z };
 
   const axisKey = (axis: 'x' | 'y' | 'z', delta: number): DirKey => {
     if (axis === 'x') return delta >= 0 ? '+x' : '-x';
@@ -1512,20 +1598,185 @@ export function buildAutoRouteNodes(
 
   const signOf = (d: DirKey): number => (d.startsWith('+') ? 1 : -1);
 
+  /**
+   * Attempts a single gentle DTU-compliant curved (or straight) tube from `pStart` to `pEnd`
+   * leaving tangentially along `startTangent` without breaking either fitting's axis.
+   * Deliberately conservative: large turns (e.g. 45°–90°) stay orthogonal with real elbows.
+   */
+  const trySmoothCurve = (
+    pStart: Vec3Tuple,
+    pEnd: Vec3Tuple,
+    startTangent: Vec3Tuple,
+    options?: {
+      allowSweep?: boolean;
+      maxAngleDeg?: number;
+      minDist?: number;
+      checkEndTangent?: boolean;
+    }
+  ): {
+    endOffset: Vec3Tuple;
+    bendOffset?: Vec3Tuple;
+    arcLen: number;
+    angleDeg: number;
+  } | null => {
+    const allowSweep = options?.allowSweep ?? true;
+    const maxAngleDeg = options?.maxAngleDeg ?? 28;
+    const minDist = options?.minDist ?? 0.35;
+    const checkEndTangent = options?.checkEndTangent ?? true;
+
+    const endOffset: Vec3Tuple = {
+      x: pEnd.x - pStart.x,
+      y: pEnd.y - pStart.y,
+      z: pEnd.z - pStart.z,
+    };
+    const dist = Math.hypot(endOffset.x, endOffset.y, endOffset.z);
+    if (dist < 0.14) return null;
+
+    const chordU = {
+      x: endOffset.x / dist,
+      y: endOffset.y / dist,
+      z: endOffset.z / dist,
+    };
+    const tU = normalizeVec(startTangent);
+    const cosAngle = Math.max(-1, Math.min(1, dotVec(tU, chordU)));
+    const angleDeg = (Math.acos(cosAngle) * 180) / Math.PI;
+
+    // Nearly straight along outlet direction: emit a clean straight tube without bendOffset
+    if (angleDeg <= 2.5) {
+      if (checkEndTangent) {
+        const endCos = Math.max(-1, Math.min(1, dotVec(chordU, desiredEndTangent)));
+        const endAngleDeg = (Math.acos(endCos) * 180) / Math.PI;
+        // Only skip checking straight arrival if the target port is aligned reasonably with the run
+        if (endAngleDeg > 35) return null;
+      }
+      return {
+        endOffset,
+        arcLen: Math.round(dist * 100) / 100,
+        angleDeg,
+      };
+    }
+
+    // Require enough span so the curve spreads gently instead of kinking right out of the fitting
+    if (dist < minDist) return null;
+
+    const forwardProj = dotVec(endOffset, tU);
+    if (forwardProj <= 0) return null;
+    const perpX = endOffset.x - tU.x * forwardProj;
+    const perpY = endOffset.y - tU.y * forwardProj;
+    const perpZ = endOffset.z - tU.z * forwardProj;
+    const perpDist = Math.hypot(perpX, perpY, perpZ);
+
+    const withinAngularCase = angleDeg <= maxAngleDeg;
+    const withinSweepCase =
+      allowSweep && forwardProj >= 0.6 && perpDist <= 0.35 && perpDist / dist <= 0.32;
+    if (!withinAngularCase && !withinSweepCase) return null;
+
+    // Place quadratic Bézier control along the departure tangent with a straight exit feel (0° kink)
+    const mid: Vec3Tuple = {
+      x: (pStart.x + pEnd.x) / 2,
+      y: (pStart.y + pEnd.y) / 2,
+      z: (pStart.z + pEnd.z) / 2,
+    };
+    const tangentDist = Math.max(
+      Math.min(0.22, forwardProj * 0.45),
+      Math.min(dist * 0.62, forwardProj * 0.54)
+    );
+    const rawCtrl: Vec3Tuple = {
+      x: pStart.x + tU.x * tangentDist,
+      y: pStart.y + tU.y * tangentDist,
+      z: pStart.z + tU.z * tangentDist,
+    };
+    const { control, clamped, metrics } = clampControlToDtu(pStart, pEnd, rawCtrl, diameter);
+    if (clamped || metrics.dtuStatus === 'limit') return null;
+
+    // Extra comfort margin beyond hard DTU bending-tool minimum so fittings aren't stressed
+    const minComfortRadius = getDtuBendLimits(diameter).toolMinM * 1.25;
+    if (metrics.minRadiusM < minComfortRadius) return null;
+
+    // Ensure the curve also arrives cleanly into the target fitting without breaking its angle
+    if (checkEndTangent) {
+      const endCos = Math.max(-1, Math.min(1, dotVec(metrics.endTangent, desiredEndTangent)));
+      const endAngleDeg = (Math.acos(endCos) * 180) / Math.PI;
+      if (endAngleDeg > 32) return null;
+    }
+
+    const bendOffset: Vec3Tuple = {
+      x: control.x - mid.x,
+      y: control.y - mid.y,
+      z: control.z - mid.z,
+    };
+    const hasBend = Math.hypot(bendOffset.x, bendOffset.y, bendOffset.z) > 0.015;
+    return {
+      endOffset,
+      ...(hasBend ? { bendOffset } : {}),
+      arcLen: Math.round(metrics.arcLengthM * 100) / 100,
+      angleDeg,
+    };
+  };
+
+  // Case A / B: Direct gentle curved (or straight) multicouche tube — 0 elbows!
+  const directCurve = trySmoothCurve(start, target, srcU, {
+    allowSweep: true,
+    maxAngleDeg: 28,
+    minDist: 0.45,
+    checkEndTangent: true,
+  });
+  if (directCurve) {
+    const tid = `b-ar-${baseStamp}-0`;
+    const isCurved = Boolean(directCurve.bendOffset);
+    return {
+      nodes: [
+        {
+          id: tid,
+          parentId: sourcePort.nodeId,
+          parentPort: sourcePort.portIndex,
+          kind: 'tube',
+          label: isCurved
+            ? `Raccordement courbe ${water === 'c' ? 'EC' : 'EF'} ${targetLabel} (${directCurve.arcLen} m)`
+            : `Raccordement ${water === 'c' ? 'EC' : 'EF'} ${targetLabel} (${directCurve.arcLen} m)`,
+          water,
+          diameter,
+          lengthM: Math.max(0.1, directCurve.arcLen),
+          dir: sourcePort.dir,
+          finish,
+          endOffset: {
+            x: Math.round(directCurve.endOffset.x * 1000) / 1000,
+            y: Math.round(directCurve.endOffset.y * 1000) / 1000,
+            z: Math.round(directCurve.endOffset.z * 1000) / 1000,
+          },
+          ...(directCurve.bendOffset
+            ? {
+                bendOffset: {
+                  x: Math.round(directCurve.bendOffset.x * 1000) / 1000,
+                  y: Math.round(directCurve.bendOffset.y * 1000) / 1000,
+                  z: Math.round(directCurve.bendOffset.z * 1000) / 1000,
+                },
+              }
+            : {}),
+          connectsToFixture: {
+            nodeId: targetPort.nodeId,
+            portIndex: targetPort.portIndex,
+          },
+        },
+      ],
+      totalMeters: directCurve.arcLen,
+      elbowCount: 0,
+      followedCompanion: false,
+    };
+  }
+
   interface RawSeg {
     dir: DirKey;
     len: number;
   }
 
-  const rawSegs: RawSeg[] = [];
-  const cur: Vec3Tuple = { ...start };
-  const pushSeg = (dir: DirKey, len: number) => {
-    if (len < 0.06) return;
-    const prev = rawSegs[rawSegs.length - 1];
+  const pushCleanSeg = (segs: RawSeg[], cur: Vec3Tuple, dir: DirKey, len: number) => {
+    if (len < 0.04) return;
+    const prev = segs[segs.length - 1];
     if (prev && prev.dir === dir) {
       prev.len += len;
     } else {
-      rawSegs.push({ dir, len });
+      segs.push({ dir, len });
     }
     const v = DIR_VEC[dir];
     cur.x += v.x * len;
@@ -1533,36 +1784,85 @@ export function buildAutoRouteNodes(
     cur.z += v.z * len;
   };
 
-  const routeToPoint = (goal: Vec3Tuple, useExitStub: boolean) => {
-    if (useExitStub) {
-      const startAxis = axisOf(sourcePort.dir);
-      const initialDelta = goal[startAxis] - cur[startAxis];
-      if (initialDelta * signOf(sourcePort.dir) > 0.35) {
-        pushSeg(sourcePort.dir, Math.abs(initialDelta));
-      } else {
-        // Short clearance exit stub so the first elbow clears the collector / fitting body
-        pushSeg(sourcePort.dir, 0.36);
+  const AXIS_PERMS: Array<['x' | 'y' | 'z', 'x' | 'y' | 'z', 'x' | 'y' | 'z']> = [
+    ['x', 'z', 'y'],
+    ['z', 'x', 'y'],
+    ['x', 'y', 'z'],
+    ['y', 'x', 'z'],
+    ['z', 'y', 'x'],
+    ['y', 'z', 'x'],
+  ];
+
+  const buildBestOrthogonalSegs = (
+    from: Vec3Tuple,
+    to: Vec3Tuple,
+    startDir: DirKey
+  ): RawSeg[] => {
+    const startAx = axisOf(startDir);
+    const startSign = signOf(startDir);
+    const deltaStartAx = (to[startAx] - from[startAx]) * startSign;
+
+    let best: RawSeg[] = [];
+    let bestScore = Infinity;
+
+    for (const order of AXIS_PERMS) {
+      const segs: RawSeg[] = [];
+      const cur: Vec3Tuple = { ...from };
+      // Add a clean clearance stub when the first move would double straight back into the fitting
+      if (deltaStartAx < -0.04 && order[0] === startAx) {
+        pushCleanSeg(segs, cur, startDir, 0.18);
+      }
+      for (const ax of order) {
+        const d = to[ax] - cur[ax];
+        if (Math.abs(d) > 0.04) {
+          pushCleanSeg(segs, cur, axisKey(ax, d), Math.abs(d));
+        }
+      }
+      if (segs.length === 0) continue;
+      const sc = scoreSegs(segs, startDir);
+      if (sc < bestScore) {
+        bestScore = sc;
+        best = segs;
       }
     }
-    // Horizontal axes first, then vertical Y
-    const order: Array<'x' | 'z' | 'y'> = ['x', 'z', 'y'];
-    for (const ax of order) {
-      const d = goal[ax] - cur[ax];
-      if (Math.abs(d) > 0.06) {
-        pushSeg(axisKey(ax, d), Math.abs(d));
-      }
-    }
+    return best;
   };
 
-  // Try following the companion (cold ↔ hot) branch in parallel as far as possible
+  const scoreSegs = (segs: RawSeg[], startDir: DirKey): number => {
+    let curD = startDir;
+    let elbows = 0;
+    let shortStubs = 0;
+    let totalLen = 0;
+
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      totalLen += s.len;
+      if (s.dir !== curD) {
+        elbows += s.dir === oppositeDir(curD) ? 2 : 1;
+      }
+      if (i > 0 && i < segs.length - 1 && s.len < 0.16) {
+        shortStubs += 1;
+      } else if (segs.length >= 2 && (i === 0 || i === segs.length - 1) && s.len < 0.12 && s.dir !== curD) {
+        shortStubs += 0.6;
+      }
+      curD = s.dir;
+    }
+    const startsAlongSrc = segs[0]?.dir === startDir ? 0.25 : 0;
+    return elbows * 1.4 + shortStubs * 2.5 + totalLen - startsAlongSrc;
+  };
+
+  // Candidate 1: best direct orthogonal route across all 6 axis permutations
+  const directSegs = buildBestOrthogonalSegs(start, target, sourcePort.dir);
+  const directScore = directSegs.length > 0 ? scoreSegs(directSegs, sourcePort.dir) : Infinity;
+
+  // Candidate 2: companion polyline route (only preferred when competitive with shortest direct path)
+  let bestSegs: RawSeg[] = directSegs;
   let followedCompanion = false;
   const companionPts = buildOffsetCompanionPolyline(targetPort, network, layout);
   if (companionPts && companionPts.length >= 2) {
-    // Pick the nearest point on the companion polyline to `sourcePort.pos`
-    // (slight tie-break favoring earlier segments closer to the collector = longer parallel run)
     let bestSegIdx = -1;
     let bestPoint: Vec3Tuple = companionPts[0];
-    let bestScore = Infinity;
+    let bestJoinScore = Infinity;
 
     for (let k = 0; k < companionPts.length - 1; k++) {
       const a = companionPts[k];
@@ -1581,84 +1881,54 @@ export function buildAutoRouteNodes(
         y: a.y + aby * t,
         z: a.z + abz * t,
       };
-      const dist = Math.hypot(proj.x - start.x, proj.y - start.y, proj.z - start.z);
-      // Skip join points right at the very tip of the fixture (< 0.25 m remaining)
+      const d = Math.hypot(proj.x - start.x, proj.y - start.y, proj.z - start.z);
       const distToTarget = Math.hypot(target.x - proj.x, target.y - proj.y, target.z - proj.z);
       if (distToTarget < 0.25) continue;
 
-      // Prefer joining earlier along the cold path when distances are comparable
-      const score = dist + k * 0.2;
-      if (score < bestScore) {
-        bestScore = score;
+      const sc = d + k * 0.15;
+      if (sc < bestJoinScore) {
+        bestJoinScore = sc;
         bestSegIdx = k;
         bestPoint = proj;
       }
     }
 
     if (bestSegIdx >= 0) {
-      // If leaving sourcePort along the same axis/direction as the joined companion segment,
-      // advance the join point slightly forward by the exit stub so we never double back
-      const joinA = companionPts[bestSegIdx];
-      const joinB = companionPts[bestSegIdx + 1];
-      const segVec = {
-        x: joinB.x - joinA.x,
-        y: joinB.y - joinA.y,
-        z: joinB.z - joinA.z,
-      };
-      const segLen = Math.hypot(segVec.x, segVec.y, segVec.z);
-      const srcV = DIR_VEC[sourcePort.dir];
       const joinPt = { ...bestPoint };
-      if (segLen > 0.45 && dotVec(normalizeVec(segVec), srcV) > 0.9) {
-        const srcAx = axisOf(sourcePort.dir);
-        const targetAhead = (joinB[srcAx] - joinPt[srcAx]) * signOf(sourcePort.dir);
-        const stubAdvance = Math.min(0.36, Math.max(0, targetAhead - 0.1));
-        joinPt[srcAx] += signOf(sourcePort.dir) * stubAdvance;
-      }
+      const approachSegs = buildBestOrthogonalSegs(start, joinPt, sourcePort.dir);
+      const compSegs: RawSeg[] = [];
+      const cur: Vec3Tuple = { ...start };
+      for (const s of approachSegs) pushCleanSeg(compSegs, cur, s.dir, s.len);
 
-      routeToPoint(joinPt, true);
-
-      // Walk the remaining companion polyline segments in parallel right into targetPort.pos
       for (let k = bestSegIdx + 1; k < companionPts.length; k++) {
         const nextPt = companionPts[k];
-        const dx = nextPt.x - cur.x;
-        const dy = nextPt.y - cur.y;
-        const dz = nextPt.z - cur.z;
-        const ax: 'x' | 'y' | 'z' =
-          Math.abs(dx) >= Math.abs(dy) && Math.abs(dx) >= Math.abs(dz)
-            ? 'x'
-            : Math.abs(dy) >= Math.abs(dx) && Math.abs(dy) >= Math.abs(dz)
-            ? 'y'
-            : 'z';
-        const dMain = nextPt[ax] - cur[ax];
-        if (Math.abs(dMain) > 0.06) {
-          pushSeg(axisKey(ax, dMain), Math.abs(dMain));
-        }
-        for (const other of ['x', 'z', 'y'] as const) {
-          if (other === ax) continue;
-          const dOther = nextPt[other] - cur[other];
-          if (Math.abs(dOther) > 0.06) {
-            pushSeg(axisKey(other, dOther), Math.abs(dOther));
-          }
+        const tailSegs = buildBestOrthogonalSegs(
+          cur,
+          nextPt,
+          compSegs[compSegs.length - 1]?.dir || sourcePort.dir
+        );
+        for (const s of tailSegs) pushCleanSeg(compSegs, cur, s.dir, s.len);
+      }
+
+      if (compSegs.length > 0) {
+        const compScore = scoreSegs(compSegs, sourcePort.dir);
+        if (compScore <= directScore + 0.35) {
+          bestSegs = compSegs;
+          followedCompanion = true;
         }
       }
-      followedCompanion = true;
     }
   }
 
-  // Fallback: direct orthogonal route if no companion branch exists
-  if (!followedCompanion) {
-    routeToPoint(target, true);
-  }
-
   // Edge case: source and target almost coincide
-  if (rawSegs.length === 0) {
-    rawSegs.push({ dir: sourcePort.dir, len: 0.25 });
+  if (bestSegs.length === 0) {
+    bestSegs.push({ dir: sourcePort.dir, len: 0.25 });
   }
 
-  // Build cumulative target corner points from rawSegs so every elbow arm is accounted for cleanly
+  // Build cumulative target corner points from bestSegs so every elbow arm is accounted for cleanly
   const segGoals: Vec3Tuple[] = [];
   const acc: Vec3Tuple = { ...start };
-  for (const s of rawSegs) {
+  for (const s of bestSegs) {
     const v = DIR_VEC[s.dir];
     acc.x += v.x * s.len;
     acc.y += v.y * s.len;
@@ -1669,7 +1939,6 @@ export function buildAutoRouteNodes(
 
   // Emit real tube + 90° elbow nodes tracking exact geometric cursor matching computeBuilderLayout()
   const nodes: BuilderNode[] = [];
-  const baseStamp = Date.now().toString(36);
   let parentId = sourcePort.nodeId;
   let parentPort = sourcePort.portIndex;
   let curDir: DirKey = sourcePort.dir;
@@ -1684,10 +1953,100 @@ export function buildAutoRouteNodes(
   let elbowCount = 0;
   let seq = 0;
 
-  for (let i = 0; i < rawSegs.length; i++) {
-    const seg = rawSegs[i];
-    const isLast = i === rawSegs.length - 1;
+  for (let i = 0; i < bestSegs.length; i++) {
+    const seg = bestSegs[i];
+    const isLast = i === bestSegs.length - 1;
     const goal = segGoals[i];
+
+    // Check if the final two orthogonal segments form a slight jog that collapses into ONE gentle curve
+    if (i === bestSegs.length - 2) {
+      const nextSeg = bestSegs[i + 1];
+      if (
+        nextSeg.dir !== seg.dir &&
+        nextSeg.dir !== oppositeDir(seg.dir) &&
+        Math.min(seg.len, nextSeg.len) <= 0.45
+      ) {
+        // Compute starting cursor if we align into seg.dir (with elbow only if needed)
+        const needTurn = seg.dir !== curDir;
+        const turnDirs: DirKey[] = !needTurn
+          ? []
+          : seg.dir === oppositeDir(curDir)
+          ? [perpendicularDirs(curDir)[0], seg.dir]
+          : [seg.dir];
+
+        const probeCur: Vec3Tuple = { ...geomCur };
+        let probeDir: DirKey = curDir;
+        for (const td of turnDirs) {
+          const v1 = DIR_VEC[probeDir];
+          const v2 = DIR_VEC[td];
+          probeCur.x += (v1.x + v2.x) * arm;
+          probeCur.y += (v1.y + v2.y) * arm;
+          probeCur.z += (v1.z + v2.z) * arm;
+          probeDir = td;
+        }
+        const curveTail = trySmoothCurve(probeCur, target, DIR_VEC[probeDir], {
+          allowSweep: true,
+          maxAngleDeg: 25,
+          minDist: 0.45,
+          checkEndTangent: true,
+        });
+        if (curveTail && curveTail.angleDeg <= 25) {
+          for (const td of turnDirs) {
+            const eid = `b-ar-${baseStamp}-${seq++}`;
+            const relOpt = getRelativeDirOptions(curDir).find((o) => o.key === td);
+            nodes.push({
+              id: eid,
+              parentId,
+              parentPort,
+              kind: 'coude',
+              label: `Coude 90° ${relOpt ? relOpt.short : td}`,
+              water,
+              diameter,
+              dir: td,
+            });
+            advanceGeom(curDir, arm);
+            advanceGeom(td, arm);
+            parentId = eid;
+            parentPort = 0;
+            curDir = td;
+            elbowCount++;
+          }
+          totalMeters = Math.round((totalMeters + curveTail.arcLen) * 100) / 100;
+          const tid = `b-ar-${baseStamp}-${seq++}`;
+          nodes.push({
+            id: tid,
+            parentId,
+            parentPort,
+            kind: 'tube',
+            label: `Raccordement courbe ${water === 'c' ? 'EC' : 'EF'} ${targetLabel} (${curveTail.arcLen} m)`,
+            water,
+            diameter,
+            lengthM: Math.max(0.1, curveTail.arcLen),
+            dir: seg.dir,
+            finish,
+            endOffset: {
+              x: Math.round(curveTail.endOffset.x * 1000) / 1000,
+              y: Math.round(curveTail.endOffset.y * 1000) / 1000,
+              z: Math.round(curveTail.endOffset.z * 1000) / 1000,
+            },
+            ...(curveTail.bendOffset
+              ? {
+                  bendOffset: {
+                    x: Math.round(curveTail.bendOffset.x * 1000) / 1000,
+                    y: Math.round(curveTail.bendOffset.y * 1000) / 1000,
+                    z: Math.round(curveTail.bendOffset.z * 1000) / 1000,
+                  },
+                }
+              : {}),
+            connectsToFixture: {
+              nodeId: targetPort.nodeId,
+              portIndex: targetPort.portIndex,
+            },
+          });
+          break;
+        }
+      }
+    }
 
     // Insert 90° elbow(s) when direction changes
     if (seg.dir !== curDir) {
@@ -1721,7 +2080,7 @@ export function buildAutoRouteNodes(
     // Compute exact remaining distance along seg.dir accounting for any upcoming elbow arm
     const ax = axisOf(seg.dir);
     const remainingAlongSeg = (goal[ax] - geomCur[ax]) * signOf(seg.dir);
-    const nextTurns = !isLast && rawSegs[i + 1].dir !== seg.dir;
+    const nextTurns = !isLast && bestSegs[i + 1].dir !== seg.dir;
     const rawLen = remainingAlongSeg - (nextTurns ? arm : 0);
 
     // Emit tube when needed (always emit final connecting tube so connectsToFixture attaches cleanly)
@@ -3196,13 +3555,15 @@ export function projectBuilderToSchema(
     return lid ? `{@${lid}}` : `Ø${run.diameter}`;
   };
 
-  // Pure top-to-bottom "schéma unifilaire électrique" layout metrics (scaled by user spacing preference)
-  const spacing = Math.max(0.65, Math.min(2.2, Number(state.S.prefs?.schemaSpacing) || 1));
-  const LEAF_W = Math.round(152 * spacing);
-  const EMPTY_WAY_W = Math.round(76 * spacing);
-  const SIBLING_GAP = Math.round(24 * spacing);
-  const RAIL_DROP_Y = Math.round(128 * spacing); // Uniform vertical drop per tier (like rows in an electrical panel)
-  const TE_SIDE_W = Math.round(170 * spacing);
+  // Pure top-to-bottom "schéma unifilaire électrique" layout metrics (independent X/Y spacing up to 350%)
+  const legacySpacing = Math.max(0.65, Math.min(3.5, Number(state.S.prefs?.schemaSpacing) || 1));
+  const spacingX = Math.max(0.65, Math.min(3.5, Number(state.S.prefs?.schemaSpacingX) || legacySpacing));
+  const spacingY = Math.max(0.65, Math.min(3.5, Number(state.S.prefs?.schemaSpacingY) || legacySpacing));
+  const LEAF_W = Math.round(152 * spacingX);
+  const EMPTY_WAY_W = Math.round(76 * spacingX);
+  const SIBLING_GAP = Math.round(24 * spacingX);
+  const RAIL_DROP_Y = Math.round(128 * spacingY); // Uniform vertical drop per tier (like rows in an electrical panel)
+  const TE_SIDE_W = Math.round(170 * spacingX);
 
   const estimateLabelW = (s: string) => Math.min(220, Math.max(70, s.length * 7.2));
 
@@ -3536,9 +3897,10 @@ export function projectBuilderToSchema(
   const targetTop = 145;
   const baseUsableW = 1220;
   const baseUsableH = 760;
-  const expand = Math.max(1, spacing);
-  const usableW = baseUsableW * expand;
-  const usableH = baseUsableH * expand;
+  const expandX = Math.max(1, spacingX);
+  const expandY = Math.max(1, spacingY);
+  const usableW = baseUsableW * expandX;
+  const usableH = baseUsableH * expandY;
   const scale = Math.min(1.06, usableW / contentW, usableH / contentH);
   const renderedW = contentW * scale;
   const renderedH = contentH * scale;

@@ -218,10 +218,15 @@ export default function App() {
     if (userRef.current) setIsDirty(true);
   }, []);
 
-  const handleChangeSchemaSpacing = useCallback((rawSpacing: number) => {
-    const nextSpacing = Math.max(0.65, Math.min(2.2, Math.round(rawSpacing * 100) / 100));
+  const handleChangeSchemaSpacing = useCallback((rawX: number, rawY: number, linked?: boolean) => {
+    const clamp = (v: number) => Math.max(0.65, Math.min(3.5, Math.round(v * 100) / 100));
+    const nextX = clamp(rawX);
+    const nextY = clamp(rawY);
     const cur = stateRef.current;
-    const prevSpacing = Math.max(0.65, Math.min(2.2, Number(cur.S.prefs?.schemaSpacing) || 1));
+    const legacyPrev = clamp(Number(cur.S.prefs?.schemaSpacing) || 1);
+    const prevX = clamp(Number(cur.S.prefs?.schemaSpacingX) || legacyPrev);
+    const prevY = clamp(Number(cur.S.prefs?.schemaSpacingY) || legacyPrev);
+    const nextLinked = linked ?? (cur.S.prefs?.schemaSpacingLinked ?? true);
     const withPref: ProjectState = {
       ...cur,
       S: {
@@ -229,16 +234,20 @@ export default function App() {
         prefs: {
           ...DEFAULT_PREFS,
           ...(cur.S.prefs || {}),
-          schemaSpacing: nextSpacing,
+          schemaSpacing: Math.round(((nextX + nextY) / 2) * 100) / 100,
+          schemaSpacingX: nextX,
+          schemaSpacingY: nextY,
+          schemaSpacingLinked: nextLinked,
         },
       },
     };
     if (builderRef.current.nodes.length > 0) {
       const { nextState } = projectBuilderToSchema(withPref, builderRef.current);
       setState(nextState);
-    } else if (Math.abs(nextSpacing - prevSpacing) > 0.001) {
-      // Scale standalone 2D schema coordinates cleanly around top-left origin past the legend
-      const ratio = nextSpacing / prevSpacing;
+    } else if (Math.abs(nextX - prevX) > 0.001 || Math.abs(nextY - prevY) > 0.001) {
+      // Scale standalone 2D schema coordinates independently along X and Y past the legend
+      const ratioX = nextX / prevX;
+      const ratioY = nextY / prevY;
       const originX = 90;
       const originY = 145;
       const snap = (v: number) => Math.round(v / 5) * 5;
@@ -249,22 +258,22 @@ export default function App() {
           return {
             ...el,
             p: el.p.map(([px, py]): [number, number] => [
-              snap(originX + (px - originX) * ratio),
-              snap(originY + (py - originY) * ratio),
+              snap(originX + (px - originX) * ratioX),
+              snap(originY + (py - originY) * ratioY),
             ]),
           };
         }
         if (isLegendEl(el.x, el.y)) return el;
         return {
           ...el,
-          x: snap(originX + (el.x - originX) * ratio),
-          y: snap(originY + (el.y - originY) * ratio),
+          x: snap(originX + (el.x - originX) * ratioX),
+          y: snap(originY + (el.y - originY) * ratioY),
         };
       });
       const scaledO = (withPref.S.O || []).map((o) => ({
         ...o,
-        x: snap(originX + (o.x - originX) * ratio),
-        y: snap(originY + (o.y - originY) * ratio),
+        x: snap(originX + (o.x - originX) * ratioX),
+        y: snap(originY + (o.y - originY) * ratioY),
       }));
       setState({
         ...withPref,
@@ -849,7 +858,9 @@ export default function App() {
             onRestoreDefault={handleResetProject}
             focusLineId={focusLineId}
             onClearFocusLine={() => setFocusLineId(null)}
-            schemaSpacing={state.S.prefs?.schemaSpacing ?? 1}
+            schemaSpacingX={state.S.prefs?.schemaSpacingX ?? state.S.prefs?.schemaSpacing ?? 1}
+            schemaSpacingY={state.S.prefs?.schemaSpacingY ?? state.S.prefs?.schemaSpacing ?? 1}
+            schemaSpacingLinked={state.S.prefs?.schemaSpacingLinked ?? true}
             onChangeSchemaSpacing={handleChangeSchemaSpacing}
           />
         )}

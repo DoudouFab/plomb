@@ -54,6 +54,8 @@ export interface BuilderNode {
   parentPort: number;
   /** World 3D coordinates for independent / detached root nodes (when parentId is null) */
   freePos?: Vec3Tuple;
+  /** 3-axis Euler rotation in degrees (XYZ order) for independent / detached root nodes */
+  freeRot?: Vec3Tuple;
   kind: BuilderNodeKind;
   label: string;
   water: WaterType;
@@ -147,6 +149,15 @@ export interface ComputedPlacement {
   curveDtuStatus?: 'ok' | 'tool_required' | 'limit';
   ports: PortPlacement[];
   depth: number;
+  /** Unrotated local-space placement snapshot when a detached root node carries freeRot */
+  baseLocal?: {
+    end: Vec3Tuple;
+    inDir: DirKey;
+    outDir: DirKey;
+    inVec?: Vec3Tuple;
+    outVec?: Vec3Tuple;
+    curveControl?: Vec3Tuple;
+  };
 }
 
 export interface BuilderBomItem {

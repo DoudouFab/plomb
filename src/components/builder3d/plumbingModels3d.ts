@@ -453,6 +453,36 @@ export function buildPlacementMesh(
   mats: PlumbingMaterialLib,
   isSelected: boolean
 ): THREE.Group {
+  const rot = placement.node.freeRot;
+  const hasRot =
+    !placement.node.parentId &&
+    Boolean(rot) &&
+    (Math.abs(rot!.x) > 0.01 || Math.abs(rot!.y) > 0.01 || Math.abs(rot!.z) > 0.01);
+
+  if (hasRot && placement.baseLocal) {
+    const { start } = placement;
+    const unrotated: ComputedPlacement = {
+      ...placement,
+      ...placement.baseLocal,
+      baseLocal: undefined,
+      node: { ...placement.node, freeRot: undefined },
+    };
+    const inner = buildPlacementMesh(unrotated, mats, isSelected);
+    inner.position.set(-start.x, -start.y, -start.z);
+
+    const pivot = new THREE.Group();
+    pivot.position.set(start.x, start.y, start.z);
+    pivot.rotation.set(
+      (rot!.x * Math.PI) / 180,
+      (rot!.y * Math.PI) / 180,
+      (rot!.z * Math.PI) / 180,
+      'XYZ'
+    );
+    pivot.add(inner);
+    tagNode(pivot, placement.node.id);
+    return pivot;
+  }
+
   const { node, start, inDir, outDir } = placement;
   const group = new THREE.Group();
   const r = radiusForDiameter(node.diameter);

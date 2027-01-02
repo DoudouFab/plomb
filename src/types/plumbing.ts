@@ -73,6 +73,9 @@ export interface ShoppingPrefs {
   includeCollectorAccessories?: boolean;
   projectName?: string;
   schemaSpacing?: number;
+  schemaSpacingX?: number;
+  schemaSpacingY?: number;
+  schemaSpacingLinked?: boolean;
   ownedQty?: Record<string, number>;
 }
 
