@@ -3624,6 +3624,21 @@ export function projectBuilderToSchema(
   };
 
   const drawnNodeIds = new Set<string>();
+  const nodeAnchorById = new Map<
+    string,
+    { x: number; y: number; railLeft?: number; railRight?: number; wayXByPort?: Map<number, number> }
+  >();
+  const pendingCrossLinks: Array<{
+    run: SimplifiedRun;
+    fromX: number;
+    fromY: number;
+    targetNodeId: string;
+    targetPortIndex: number;
+    water: 'f' | 'c';
+    lineId?: string;
+    fallbackLabel: string;
+    staggerY: number;
+  }> = [];
 
   /**
    * Draws any node centered within horizontal band [centerX - slotW/2, centerX + slotW/2]
@@ -3643,6 +3658,7 @@ export function projectBuilderToSchema(
       const r0 = runsByFromPort.get(`${node.id}:0`);
       const nextNode = r0?.toNodeId ? nodeById.get(r0.toNodeId) : undefined;
       registerCompteurOutlet(node, centerX, topY);
+      nodeAnchorById.set(node.id, { x: centerX, y: topY });
       const title = node.label || 'Compteur';
       pushText(centerX - estimateLabelW(title) / 2, topY - 18, title, 0);
 
@@ -3657,6 +3673,19 @@ export function projectBuilderToSchema(
         pushText(centerX + 14, topY + 78, unifilaireDiaToken(r0), 0);
         if (nextNode) {
           drawUnifilaire(nextNode, centerX, dropY, r0, 0);
+        } else if (r0.connectsToFixture) {
+          const fx = nodeById.get(r0.connectsToFixture.nodeId);
+          pendingCrossLinks.push({
+            run: r0,
+            fromX: centerX,
+            fromY: dropY,
+            targetNodeId: r0.connectsToFixture.nodeId,
+            targetPortIndex: r0.connectsToFixture.portIndex,
+            water: r0.water,
+            lineId: lid,
+            fallbackLabel: fx ? `${shortFixtureLabel(fx)} (${r0.water === 'c' ? 'EC' : 'EF'})` : 'Liaison',
+            staggerY: 0,
+          });
         }
       }
       return;
@@ -3666,6 +3695,7 @@ export function projectBuilderToSchema(
       if (node.terminalType === 'chauffe_eau' || node.terminalType === 'groupe_hydro') {
         const isHydro = node.terminalType === 'groupe_hydro';
         registerRaccordOutlet(node, centerX, topY);
+        nodeAnchorById.set(node.id, { x: centerX, y: topY });
         const label = node.label || (isHydro ? 'Groupe hydrophore F 1"' : 'Chauffe-eau');
         pushText(centerX + 18, topY + 5, label, 0);
         const outRun = runsByFromPort.get(`${node.id}:0`);
@@ -3683,6 +3713,19 @@ export function projectBuilderToSchema(
           pushText(centerX + 14, topY + RAIL_DROP_Y * 0.56, unifilaireDiaToken(outRun), 0);
           if (outTarget) {
             drawUnifilaire(outTarget, centerX, nextY, outRun, 0);
+          } else if (outRun.connectsToFixture) {
+            const fx = nodeById.get(outRun.connectsToFixture.nodeId);
+            pendingCrossLinks.push({
+              run: outRun,
+              fromX: centerX,
+              fromY: nextY,
+              targetNodeId: outRun.connectsToFixture.nodeId,
+              targetPortIndex: outRun.connectsToFixture.portIndex,
+              water: outRun.water,
+              lineId: lid,
+              fallbackLabel: fx ? `${shortFixtureLabel(fx)} (${outRun.water === 'c' ? 'EC' : 'EF'})` : 'Liaison',
+              staggerY: 0,
+            });
           }
         }
         return;
@@ -3698,6 +3741,7 @@ export function projectBuilderToSchema(
         ]);
       }
       registerRaccordOutlet(node, centerX, topY);
+      nodeAnchorById.set(node.id, { x: isDual ? centerX + 14 : centerX, y: topY });
       const lbl = `${shortFixtureLabel(node)}${isDual ? ' (1C+1F)' : ''}`;
       const staggerY = (leafStaggerIndex % 2) * 20;
       pushText(centerX - estimateLabelW(lbl) / 2 + 6, topY + 26 + staggerY, lbl, 0);
@@ -3718,6 +3762,8 @@ export function projectBuilderToSchema(
       const branchX = leftX + straightW + SIBLING_GAP + sideW / 2;
       const nextY = topY + RAIL_DROP_Y;
 
+      nodeAnchorById.set(node.id, { x: trunkX, y: topY });
+
       // Short horizontal connector if incoming center differs from trunkX
       if (Math.abs(trunkX - centerX) > 2) {
         pushPipe(node.water, [
@@ -3736,7 +3782,22 @@ export function projectBuilderToSchema(
         if (r0.valveIds.length > 0) pushValve(trunkX, topY + 32);
         pushText(trunkX + 12, topY + RAIL_DROP_Y * 0.55, unifilaireDiaToken(r0), 0);
         const t0 = r0.toNodeId ? nodeById.get(r0.toNodeId) : undefined;
-        if (t0) drawUnifilaire(t0, trunkX, nextY, r0, 0);
+        if (t0) {
+          drawUnifilaire(t0, trunkX, nextY, r0, 0);
+        } else if (r0.connectsToFixture) {
+          const fx = nodeById.get(r0.connectsToFixture.nodeId);
+          pendingCrossLinks.push({
+            run: r0,
+            fromX: trunkX,
+            fromY: nextY,
+            targetNodeId: r0.connectsToFixture.nodeId,
+            targetPortIndex: r0.connectsToFixture.portIndex,
+            water: r0.water,
+            lineId: lid0,
+            fallbackLabel: fx ? `${shortFixtureLabel(fx)} (${r0.water === 'c' ? 'EC' : 'EF'})` : 'Liaison',
+            staggerY: 0,
+          });
+        }
       }
 
       // Single straight perpendicular right branch → straight drop
@@ -3750,7 +3811,22 @@ export function projectBuilderToSchema(
         if (r1.valveIds.length > 0) pushValve(branchX, topY + 32);
         pushText(branchX + 12, topY + RAIL_DROP_Y * 0.55, unifilaireDiaToken(r1), 0);
         const t1 = r1.toNodeId ? nodeById.get(r1.toNodeId) : undefined;
-        if (t1) drawUnifilaire(t1, branchX, nextY, r1, 1);
+        if (t1) {
+          drawUnifilaire(t1, branchX, nextY, r1, 1);
+        } else if (r1.connectsToFixture) {
+          const fx = nodeById.get(r1.connectsToFixture.nodeId);
+          pendingCrossLinks.push({
+            run: r1,
+            fromX: branchX,
+            fromY: nextY,
+            targetNodeId: r1.connectsToFixture.nodeId,
+            targetPortIndex: r1.connectsToFixture.portIndex,
+            water: r1.water,
+            lineId: lid1,
+            fallbackLabel: fx ? `${shortFixtureLabel(fx)} (${r1.water === 'c' ? 'EC' : 'EF'})` : 'Liaison',
+            staggerY: 20,
+          });
+        }
       }
       return;
     }
@@ -3796,6 +3872,15 @@ export function projectBuilderToSchema(
 
       const railLeft = slots[0].cx - 24;
       const railRight = slots[slots.length - 1].cx + 24;
+      const wayXByPort = new Map<number, number>();
+      slots.forEach((s) => wayXByPort.set(s.portIndex, s.cx));
+      nodeAnchorById.set(node.id, {
+        x: centerX,
+        y: topY,
+        railLeft,
+        railRight,
+        wayXByPort,
+      });
 
       // Crisp horizontal distribution rail (just like an electrical panel busbar)
       pushPipe(node.water, [
@@ -3851,7 +3936,17 @@ export function projectBuilderToSchema(
           const fx = nodeById.get(run.connectsToFixture.nodeId);
           const lbl = fx ? `${shortFixtureLabel(fx)} (${run.water === 'c' ? 'EC' : 'EF'})` : 'Liaison';
           const staggerY = (leafIdx++ % 2) * 20;
-          pushText(vx - estimateLabelW(lbl) / 2 + 6, dropY + 26 + staggerY, lbl, 0);
+          pendingCrossLinks.push({
+            run,
+            fromX: vx,
+            fromY: dropY,
+            targetNodeId: run.connectsToFixture.nodeId,
+            targetPortIndex: run.connectsToFixture.portIndex,
+            water: run.water,
+            lineId: lid,
+            fallbackLabel: lbl,
+            staggerY,
+          });
         }
       });
     }
@@ -3864,6 +3959,83 @@ export function projectBuilderToSchema(
     const rootCenterX = rootCursorX + rw / 2;
     drawUnifilaire(root, rootCenterX, 195, null, 0);
     rootCursorX += rw + 120;
+  });
+
+  // Draw real orthogonal unifilaire bridge lines for cross-root links (`connectsToFixture`),
+  // e.g. a collector fed from the meter linked to a collector fed from the pump.
+  pendingCrossLinks.forEach((lnk, idx) => {
+    const targetAnchor = nodeAnchorById.get(lnk.targetNodeId);
+    if (!targetAnchor) {
+      pushText(
+        lnk.fromX - estimateLabelW(lnk.fallbackLabel) / 2 + 6,
+        lnk.fromY + 26 + lnk.staggerY,
+        lnk.fallbackLabel,
+        0
+      );
+      return;
+    }
+
+    let toX = targetAnchor.x;
+    const toY = targetAnchor.y;
+    const targetNode = nodeById.get(lnk.targetNodeId);
+    if (targetNode?.kind === 'collecteur') {
+      if (lnk.targetPortIndex >= 0 && targetAnchor.wayXByPort?.has(lnk.targetPortIndex)) {
+        toX = targetAnchor.wayXByPort.get(lnk.targetPortIndex)!;
+      } else if (
+        targetAnchor.railLeft !== undefined &&
+        targetAnchor.railRight !== undefined
+      ) {
+        toX = lnk.fromX < targetAnchor.x ? targetAnchor.railLeft : targetAnchor.railRight;
+      }
+    }
+
+    if (Math.abs(lnk.fromX - toX) < 3 && Math.abs(lnk.fromY - toY) < 3) {
+      return;
+    }
+
+    // Route orthogonally via a clean horizontal corridor below the drop (or slightly shifted per link)
+    const corridorOffset = (idx % 3) * 18;
+    const busY =
+      Math.abs(toY - lnk.fromY) < 28
+        ? toY + corridorOffset
+        : lnk.fromY + 12 + corridorOffset;
+    if (Math.abs(toY - busY) < 3) {
+      pushPipe(
+        lnk.water,
+        [
+          [lnk.fromX, lnk.fromY],
+          [toX, toY],
+        ],
+        lnk.lineId
+      );
+    } else if (busY > toY) {
+      // Come up from below/side to reach a higher collector rail cleanly without crossing labels
+      const approachY = toY - 26 - corridorOffset;
+      const sideX = toX + (lnk.fromX < toX ? -28 : 28);
+      pushPipe(
+        lnk.water,
+        [
+          [lnk.fromX, lnk.fromY],
+          [lnk.fromX, busY],
+          [sideX, busY],
+          [sideX, approachY],
+          [toX, approachY],
+          [toX, toY],
+        ],
+        lnk.lineId
+      );
+    } else {
+      pushPipe(
+        lnk.water,
+        [
+          [lnk.fromX, lnk.fromY],
+          [lnk.fromX, busY],
+          [toX, busY],
+          [toX, toY],
+        ],
+        lnk.lineId
+      );
+    }
   });
 
   // Normalize & fit drawn schematic elements cleanly into the 1400x980 sheet (leaving space for the top-left legend)

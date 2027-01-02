@@ -7,6 +7,7 @@ import {
   ChevronUp,
   ClipboardList,
   CornerDownRight,
+  Download,
   Flame,
   GitBranch,
   Layers,
@@ -87,6 +88,7 @@ interface Builder3DViewProps {
   onResetToEmpty?: () => void;
   onExportToProject: (network: BuilderNetwork) => void;
   onProjectToSchema: (network: BuilderNetwork) => void;
+  onExportJson?: () => void;
 }
 
 type AddKind = Exclude<BuilderNodeKind, 'compteur'>;
@@ -103,6 +105,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   onResetToEmpty,
   onExportToProject,
   onProjectToSchema,
+  onExportJson,
 }) => {
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [activePortKey, setActivePortKey] = useState<string | null>(null);
@@ -2202,6 +2205,19 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                 <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
                 Nouveau réseau vierge
               </button>
+              {onExportJson && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    onExportJson();
+                  }}
+                  className="w-full text-left px-3 py-2 text-xs text-[#174A86] hover:bg-slate-50 inline-flex items-center gap-2 cursor-pointer font-medium"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#174A86]" />
+                  Exporter JSON (2D + 3D)
+                </button>
+              )}
               <div className="my-1 border-t border-slate-100 sm:hidden" />
               <div className="flex items-center justify-around px-2 py-1 sm:hidden">
                 {(

@@ -1,4 +1,5 @@
 import { createBaseData, createDefaultOutlets } from '../data/defaultSchema';
+import { BuilderNetwork } from '../types/builder3d';
 import { DEFAULT_PREFS, ProjectState, SchemaElement } from '../types/plumbing';
 
 export function downloadBlob(filename: string, content: BlobPart, mime: string): void {
@@ -13,38 +14,71 @@ export function downloadBlob(filename: string, content: BlobPart, mime: string):
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function exportProjectJson(state: ProjectState): void {
-  downloadBlob(
-    'schema_eau.json',
-    JSON.stringify({ D: state.D, S: state.S }, null, 2),
-    'application/json'
-  );
+export function serializeProjectJson(
+  state: ProjectState,
+  builderNetwork?: BuilderNetwork
+): string {
+  const payload: { D: SchemaElement[]; S: ProjectState['S']; builderNetwork?: BuilderNetwork } = {
+    D: state.D,
+    S: state.S,
+  };
+  if (builderNetwork && builderNetwork.nodes.length > 0) {
+    payload.builderNetwork = builderNetwork;
+  }
+  return JSON.stringify(payload, null, 2);
 }
 
-export function parseImportedProjectJson(rawText: string): ProjectState {
+export function exportProjectJson(
+  state: ProjectState,
+  builderNetwork?: BuilderNetwork
+): string {
+  const rawName = (state.S.prefs?.projectName || 'plombplan_projet')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase();
+  const filename = `${rawName || 'plombplan_projet'}.json`;
+  downloadBlob(filename, serializeProjectJson(state, builderNetwork), 'application/json');
+  return filename;
+}
+
+export function parseImportedProjectJson(rawText: string): {
+  state: ProjectState;
+  builderNetwork?: BuilderNetwork;
+} {
   const parsed = JSON.parse(rawText);
   // Compatible with schema_eau_v1 (array of elements)
   if (Array.isArray(parsed)) {
     return {
-      D: parsed as SchemaElement[],
-      S: createBaseData(),
+      state: {
+        D: parsed as SchemaElement[],
+        S: createBaseData(),
+      },
     };
   }
-  // Compatible with schema_eau_v2 & v3 ({ D, S })
+  // Compatible with schema_eau_v2 & v3 ({ D, S, builderNetwork? })
   if (parsed && Array.isArray(parsed.D) && parsed.S && Array.isArray(parsed.S.L)) {
+    const net =
+      parsed.builderNetwork && Array.isArray(parsed.builderNetwork.nodes)
+        ? (parsed.builderNetwork as BuilderNetwork)
+        : undefined;
     return {
-      D: parsed.D,
-      S: {
-        L: parsed.S.L,
-        C: Array.isArray(parsed.S.C) ? parsed.S.C : createBaseData().C,
-        X: Array.isArray(parsed.S.X) ? parsed.S.X : [],
-        O:
-          Array.isArray(parsed.S.O) && parsed.S.O.length > 0
-            ? parsed.S.O
-            : createDefaultOutlets(),
-        ok: parsed.S.ok || {},
-        prefs: { ...DEFAULT_PREFS, ...(parsed.S.prefs || {}) },
+      state: {
+        D: parsed.D,
+        S: {
+          L: parsed.S.L,
+          C: Array.isArray(parsed.S.C) ? parsed.S.C : createBaseData().C,
+          X: Array.isArray(parsed.S.X) ? parsed.S.X : [],
+          O:
+            Array.isArray(parsed.S.O) && parsed.S.O.length > 0
+              ? parsed.S.O
+              : createDefaultOutlets(),
+          ok: parsed.S.ok || {},
+          prefs: { ...DEFAULT_PREFS, ...(parsed.S.prefs || {}) },
+        },
       },
+      builderNetwork: net,
     };
   }
   throw new Error('Format JSON non reconnu. Choisissez un fichier enregistré depuis PlombPlan ou schéma_eau.');

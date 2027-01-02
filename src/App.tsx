@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Box,
   Cloud,
+  Copy,
+  Download,
   FolderOpen,
   Image as ImageIcon,
   Layers,
@@ -55,7 +57,11 @@ import {
   saveBuilderNetwork,
   syncSchemaChangesToBuilder,
 } from './utils/builder3dLayout';
-import { exportProjectJson, parseImportedProjectJson } from './utils/export';
+import {
+  exportProjectJson,
+  parseImportedProjectJson,
+  serializeProjectJson,
+} from './utils/export';
 
 export default function App() {
   const [state, setState] = useState<ProjectState>(() => loadProject());
@@ -564,10 +570,24 @@ export default function App() {
     }
   };
 
-  const handleSaveJson = () => {
-    exportProjectJson(state);
-    setNotice({ text: 'Fichier schema_eau.json enregistré.', tone: 'ok' });
-  };
+  const handleSaveJson = useCallback(() => {
+    const filename = exportProjectJson(stateRef.current, builderRef.current);
+    setNotice({ text: `Fichier « ${filename} » exporté (2D + 3D).`, tone: 'ok' });
+  }, []);
+
+  const handleCopyJson = useCallback(async () => {
+    const raw = serializeProjectJson(stateRef.current, builderRef.current);
+    try {
+      await navigator.clipboard.writeText(raw);
+      setNotice({ text: 'JSON complet (2D + 3D) copié dans le presse-papiers.', tone: 'ok' });
+    } catch {
+      const filename = exportProjectJson(stateRef.current, builderRef.current);
+      setNotice({
+        text: `Copie impossible — fichier « ${filename} » téléchargé.`,
+        tone: 'ok',
+      });
+    }
+  }, []);
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -578,8 +598,16 @@ export default function App() {
       const imported = parseImportedProjectJson(text);
       setHistory((prev) => [...prev.slice(-79), state]);
       setFuture([]);
-      setState(imported);
-      setNotice({ text: `Fichier « ${file.name} » chargé.`, tone: 'ok' });
+      setState(imported.state);
+      if (imported.builderNetwork) {
+        setBuilderNetwork(imported.builderNetwork);
+      }
+      setNotice({
+        text: imported.builderNetwork
+          ? `Fichier « ${file.name} » chargé (2D + 3D).`
+          : `Fichier « ${file.name} » chargé.`,
+        tone: 'ok',
+      });
     } catch (err) {
       setNotice({
         text:
@@ -753,6 +781,25 @@ export default function App() {
             Ouvrir un .json
           </button>
           <span className="text-slate-300">|</span>
+          <button
+            type="button"
+            onClick={handleSaveJson}
+            className="inline-flex items-center gap-1.5 text-[#174A86] hover:text-[#123c6e] font-medium whitespace-nowrap cursor-pointer"
+            title="Télécharger le projet complet (schéma 2D + réseau 3D) en .json"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Exporter .json
+          </button>
+          <button
+            type="button"
+            onClick={handleCopyJson}
+            className="inline-flex items-center gap-1.5 hover:text-slate-900 font-medium whitespace-nowrap cursor-pointer"
+            title="Copier le JSON complet (2D + 3D) dans le presse-papiers"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            Copier JSON
+          </button>
+          <span className="text-slate-300">|</span>
           {!confirmReset && !confirmBlank ? (
             <>
               <button
@@ -874,6 +921,7 @@ export default function App() {
             onResetToEmpty={handleStartBlankProject}
             onExportToProject={handleExportBuilderToProject}
             onProjectToSchema={handleProjectBuilderToSchema}
+            onExportJson={handleSaveJson}
           />
         )}
 
