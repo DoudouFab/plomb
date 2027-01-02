@@ -7,6 +7,7 @@ import {
   FINISH_LABELS,
   TubeFinish,
   WaterLine,
+  WaterType,
 } from '../types/plumbing';
 import { DetectedSegment } from '../utils/pipeSegment';
 
@@ -16,7 +17,7 @@ interface SegmentModalProps {
   allLines: WaterLine[];
   linkedLine: WaterLine | null;
   onClose: () => void;
-  onSaveLine: (line: WaterLine, isNew: boolean) => void;
+  onSaveLine: (line: WaterLine, isNew: boolean, water: WaterType) => void;
   onSwitchLinkedLine: (lineId: string | null) => void;
   onOpenInLinesView: (lineId: string) => void;
 }
@@ -33,9 +34,11 @@ export const SegmentModal: React.FC<SegmentModalProps> = ({
 }) => {
   const [draft, setDraft] = useState<WaterLine | null>(null);
   const [isNew, setIsNew] = useState(false);
+  const [water, setWater] = useState<WaterType>('f');
 
   useEffect(() => {
     if (!open || !segment) return;
+    setWater(segment.water);
     if (linkedLine) {
       setDraft({ ...linkedLine });
       setIsNew(false);
@@ -73,13 +76,12 @@ export const SegmentModal: React.FC<SegmentModalProps> = ({
 
   if (!open || !segment || !draft) return null;
 
-  const isHot = segment.water === 'c';
   const ep0 = segment.endpoints[0];
   const ep1 = segment.endpoints[1];
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onSaveLine(draft, isNew);
+    onSaveLine(draft, isNew, water);
   };
 
   const bump = (field: 'ce' | 'cr' | 'te' | 'tr', delta: number) => {
@@ -111,20 +113,38 @@ export const SegmentModal: React.FC<SegmentModalProps> = ({
       >
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-slate-200 flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 text-xs mb-1">
-              <span
-                className={`font-semibold ${
-                  isHot ? 'text-[#C83228]' : 'text-[#174A86]'
-                }`}
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs mb-1.5">
+              <div
+                className="inline-flex items-center p-0.5 bg-slate-100 rounded-md"
+                role="group"
+                aria-label="Circuit du tronçon"
               >
-                {isHot ? 'Eau chaude (EC)' : 'Eau froide (EF)'}
-              </span>
+                <button
+                  type="button"
+                  onClick={() => setWater('f')}
+                  className={`px-2 py-0.5 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
+                    water === 'f'
+                      ? 'bg-[#174A86] text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Eau froide (EF)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWater('c')}
+                  className={`px-2 py-0.5 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
+                    water === 'c'
+                      ? 'bg-[#C83228] text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Eau chaude (EC)
+                </button>
+              </div>
               {!isNew && (
-                <>
-                  <span className="text-slate-300">·</span>
-                  <span className="text-slate-500">{getLineZone(draft)}</span>
-                </>
+                <span className="text-slate-500">{getLineZone(draft)}</span>
               )}
             </div>
             <h2 className="text-base font-semibold text-slate-900 truncate">

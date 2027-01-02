@@ -48,6 +48,7 @@ import {
   ToolMode,
   ValveEl,
   WaterLine,
+  WaterType,
 } from '../types/plumbing';
 import { exportSvgToPng } from '../utils/export';
 import { DetectedSegment, detectPipeSegment } from '../utils/pipeSegment';
@@ -734,25 +735,45 @@ export const SchemaEditor: React.FC<SchemaEditorProps> = ({
     return `Texte : ${resolveLabelText(hoverEl.s, state.S)}`;
   }, [hoverOutlet, mode, hoverSegment, hoverEl, lineById, collectorById, audit.valveCountByCollector, state.S]);
 
-  const handleSaveSegmentLine = (draft: WaterLine, isNew: boolean) => {
+  const handleSaveSegmentLine = (draft: WaterLine, isNew: boolean, water: WaterType) => {
     if (!activeSegment) return;
     let nextL: WaterLine[];
-    let nextD = state.D;
+    const idxSet = new Set(activeSegment.pipeIndices);
+    const linkedId = isNew ? draft.id : activeSegment.lineId || draft.id;
     if (isNew) {
       nextL = [...state.S.L, draft];
-      const idxSet = new Set(activeSegment.pipeIndices);
-      nextD = state.D.map((el, i) => {
-        if (idxSet.has(i) && el.t === 'p' && !el.l) {
-          return { ...el, l: draft.id };
-        }
-        return el;
-      });
     } else {
       nextL = state.S.L.map((l) => (l.id === draft.id ? draft : l));
     }
+    const nextD = state.D.map((el, i) => {
+      if (el.t !== 'p') return el;
+      const inSeg = idxSet.has(i) || (Boolean(linkedId) && el.l === linkedId && activeSegment.water !== water);
+      if (!inSeg) return el;
+      const updated = el.c !== water ? { ...el, c: water } : el;
+      if (isNew && idxSet.has(i) && !updated.l) {
+        return { ...updated, l: draft.id };
+      }
+      return updated;
+    });
     onCommit({ D: nextD, S: { ...state.S, L: nextL } }, true);
     setActiveSegment(null);
     setOverrideLineId(null);
+  };
+
+  const switchSelectedPipeWater = (water: WaterType) => {
+    if (singleSelectedIdx === null || !singleEl || singleEl.t !== 'p') return;
+    const midIdx = Math.floor(singleEl.p.length / 2);
+    const a = singleEl.p[Math.max(0, midIdx - 1)];
+    const b = singleEl.p[Math.min(singleEl.p.length - 1, midIdx)];
+    const pt = { x: (a[0] + b[0]) / 2, y: (a[1] + b[1]) / 2 };
+    const seg = detectPipeSegment(state.D, state.S.C, pt, singleSelectedIdx, 'all');
+    const idxSet = new Set(seg ? seg.pipeIndices : [singleSelectedIdx]);
+    const nextD = state.D.map((el, i) =>
+      el.t === 'p' && (idxSet.has(i) || (Boolean(singleEl.l) && el.l === singleEl.l))
+        ? { ...el, c: water }
+        : el
+    );
+    onCommit({ ...state, D: nextD }, true);
   };
 
   const openSelectedPipeSegment = () => {
@@ -1707,33 +1728,25 @@ export const SchemaEditor: React.FC<SchemaEditorProps> = ({
                       <div className="grid grid-cols-2 gap-1.5">
                         <button
                           type="button"
-                          onClick={() =>
-                            updateSelectedElement((el) =>
-                              el.t === 'p' ? { ...el, c: 'f' } : el
-                            )
-                          }
-                          className={`py-1.5 text-xs font-medium border rounded-md ${
+                          onClick={() => switchSelectedPipeWater('f')}
+                          className={`py-1.5 text-xs font-medium border rounded-md cursor-pointer ${
                             singleEl.c === 'f'
                               ? 'bg-[#174A86] text-white border-[#174A86]'
-                              : 'bg-white text-slate-700 border-slate-200'
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
                           }`}
                         >
-                          Eau froide
+                          Eau froide (EF)
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
-                            updateSelectedElement((el) =>
-                              el.t === 'p' ? { ...el, c: 'c' } : el
-                            )
-                          }
-                          className={`py-1.5 text-xs font-medium border rounded-md ${
+                          onClick={() => switchSelectedPipeWater('c')}
+                          className={`py-1.5 text-xs font-medium border rounded-md cursor-pointer ${
                             singleEl.c === 'c'
                               ? 'bg-[#C83228] text-white border-[#C83228]'
-                              : 'bg-white text-slate-700 border-slate-200'
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
                           }`}
                         >
-                          Eau chaude
+                          Eau chaude (EC)
                         </button>
                       </div>
                     </div>
