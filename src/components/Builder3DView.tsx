@@ -35,10 +35,11 @@ import {
   StartFixtureType,
   TERMINAL_DEFAULT_DIAMETER,
   TERMINAL_FIXTURE_LABELS,
+  TERMINAL_FIXTURE_SPEC,
   TerminalFixtureType,
   isDualWaterFixture,
 } from '../types/builder3d';
-import { TubeFinish, WaterType } from '../types/plumbing';
+import { MOUNTING_LABELS, OutletMounting, TubeFinish, WaterType } from '../types/plumbing';
 import {
   angleFromDirKey,
   angleFromOutVec,
@@ -56,6 +57,7 @@ import {
   getDtuBendLimits,
   getRelativeDirOptions,
   connectPipesToCollector,
+  connectTwoPorts,
   groupValvesIntoCollector,
   InsertOnTubeKind,
   insertNodeOnTube,
@@ -77,6 +79,8 @@ import {
 interface Builder3DViewProps {
   network: BuilderNetwork;
   onChangeNetwork: (next: BuilderNetwork) => void;
+  history: BuilderNetwork[];
+  onChangeHistory: React.Dispatch<React.SetStateAction<BuilderNetwork[]>>;
   onResetToEmpty?: () => void;
   onExportToProject: (network: BuilderNetwork) => void;
   onProjectToSchema: (network: BuilderNetwork) => void;
@@ -91,13 +95,17 @@ const _camGoal = new THREE.Vector3();
 export const Builder3DView: React.FC<Builder3DViewProps> = ({
   network,
   onChangeNetwork,
+  history,
+  onChangeHistory,
   onResetToEmpty,
   onExportToProject,
   onProjectToSchema,
 }) => {
-  const [history, setHistory] = useState<BuilderNetwork[]>([]);
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [activePortKey, setActivePortKey] = useState<string | null>(null);
+  const [freeInsertMode, setFreeInsertMode] = useState(false);
+  const [linkMode, setLinkMode] = useState(false);
+  const [linkPortKeys, setLinkPortKeys] = useState<string[]>([]);
   const [dockOpen, setDockOpen] = useState(true);
   const [editingNode, setEditingNode] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
@@ -119,6 +127,8 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const [colIntegrated, setColIntegrated] = useState<boolean>(true);
   const [termType, setTermType] = useState<TerminalFixtureType>('wc');
   const [termLabel, setTermLabel] = useState<string>('');
+  const [termMounting, setTermMounting] = useState<OutletMounting>('apparent');
+  const [termSchell, setTermSchell] = useState<boolean>(true);
   const [routeTargetKey, setRouteTargetKey] = useState<string>('');
   const [targetCollectorId, setTargetCollectorId] = useState<string>('');
   const [routeNotice, setRouteNotice] = useState<string | null>(null);
@@ -148,15 +158,17 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     (clientX: number, clientY: number, node: BuilderNode, t: number) => void
   >(() => {});
   const onCloseTubeMenuRef = useRef<() => void>(() => {});
+  const camTargetRef = useRef<THREE.Vector3>(new THREE.Vector3(0, 0.5, 0));
   const networkRef = useRef(network);
   const layoutRef = useRef<ReturnType<typeof computeBuilderLayout> | null>(null);
   const onChangeNetworkRef = useRef(onChangeNetwork);
   const pushHistoryRef = useRef<(snapshot: BuilderNetwork) => void>(() => {});
+  const undoRef = useRef<() => void>(() => {});
 
   networkRef.current = network;
   onChangeNetworkRef.current = onChangeNetwork;
   pushHistoryRef.current = (snapshot: BuilderNetwork) => {
-    setHistory((prev) => [...prev.slice(-39), snapshot]);
+    onChangeHistory((prev) => [...prev.slice(-39), snapshot]);
   };
   onCloseTubeMenuRef.current = () => {
     setTubeMenu(null);
@@ -188,7 +200,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   };
 
   const resetTransientState = useCallback(() => {
-    setHistory([]);
+    onChangeHistory([]);
     setSelectedNodeIds([]);
     setEditingNode(false);
     setActivePortKey(null);
@@ -196,15 +208,27 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     setTargetCollectorId('');
     setRouteNotice(null);
     setTubeMenu(null);
-  }, []);
+    setLinkMode(false);
+    setLinkPortKeys([]);
+    setFreeInsertMode(false);
+  }, [onChangeHistory]);
 
   // When parent resets network to empty (e.g., global "Repartir de 0"), clear 3D local UI state cleanly
+  const prevNodesLenRef = useRef(network.nodes.length);
   useEffect(() => {
-    if (network.nodes.length === 0) {
-      resetTransientState();
+    if (network.nodes.length === 0 && prevNodesLenRef.current > 0) {
+      setSelectedNodeIds([]);
+      setEditingNode(false);
+      setActivePortKey(null);
+      setRouteTargetKey('');
+      setTargetCollectorId('');
+      setTubeMenu(null);
+      setLinkMode(false);
+      setLinkPortKeys([]);
       lastSyncedPortRef.current = '';
     }
-  }, [network.nodes.length, resetTransientState]);
+    prevNodesLenRef.current = network.nodes.length;
+  }, [network.nodes.length]);
 
   const layout = useMemo(() => computeBuilderLayout(network), [network]);
   layoutRef.current = layout;
@@ -263,9 +287,54 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     }
   }, [activePortIdentity, activePort?.dir, addKind]);
 
-  // Pick handler invoked from 3D raycast (Ctrl/Cmd + click enables multi-selection)
+  const findPortByKey = useCallback(
+    (key: string) => {
+      const sep = key.lastIndexOf(':');
+      if (sep < 0) return null;
+      const nid = key.slice(0, sep);
+      const idx = Number(key.slice(sep + 1));
+      const pl = layout.byId.get(nid);
+      return pl?.ports.find((p) => p.portIndex === idx) || null;
+    },
+    [layout.byId]
+  );
+
+  // Pick handler invoked from 3D raycast (Ctrl/Cmd + click enables multi-selection; Relier mode picks 2 ports)
   onPickRef.current = (nodeId, portKey, additive = false) => {
     setShowMoreMenu(false);
+    if (linkMode) {
+      if (portKey) {
+        const picked = findPortByKey(portKey);
+        if (!picked) return;
+        if (picked.occupiedById || picked.connectedById) {
+          setRouteNotice('Cette sortie est déjà raccordée — choisissez une sortie libre.');
+          return;
+        }
+        setLinkPortKeys((prev) => {
+          if (prev.includes(portKey)) return prev.filter((k) => k !== portKey);
+          if (prev.length >= 2) return [prev[1], portKey];
+          return [...prev, portKey];
+        });
+        return;
+      }
+      if (nodeId) {
+        // Convenience: clicking the body of a piece in Relier mode grabs its first available port
+        const pl = layout.byId.get(nodeId);
+        const free =
+          pl?.ports.find((p) => p.role === 'fixture_target' && !p.connectedById) ||
+          pl?.ports.find((p) => !p.occupiedById && !p.connectedById);
+        if (free) {
+          const fk = `${free.nodeId}:${free.portIndex}`;
+          setLinkPortKeys((prev) => {
+            if (prev.includes(fk)) return prev.filter((k) => k !== fk);
+            if (prev.length >= 2) return [prev[1], fk];
+            return [...prev, fk];
+          });
+        }
+      }
+      return;
+    }
+
     if (portKey && !additive) {
       const target = layout.fixtureTargets.find((p) => `${p.nodeId}:${p.portIndex}` === portKey);
       if (target) {
@@ -275,6 +344,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         setWaterType(target.water);
         const matchOpen = layout.openPorts.find((p) => p.water === target.water);
         if (matchOpen) setActivePortKey(`${matchOpen.nodeId}:${matchOpen.portIndex}`);
+        setFreeInsertMode(false);
         setDockOpen(true);
         return;
       }
@@ -283,6 +353,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         setActivePortKey(portKey);
         setSelectedNodeIds([]);
         setEditingNode(false);
+        setFreeInsertMode(false);
         setDockOpen(true);
         return;
       }
@@ -301,7 +372,9 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       setSelectedNodeIds([nodeId]);
       setEditingNode(true);
       const pl = layout.byId.get(nodeId);
-      const freePort = pl?.ports.find((p) => p.role !== 'fixture_target' && !p.occupiedById);
+      const freePort = pl?.ports.find(
+        (p) => p.role !== 'fixture_target' && !p.occupiedById && !p.connectedById
+      );
       if (freePort) {
         setActivePortKey(`${freePort.nodeId}:${freePort.portIndex}`);
       }
@@ -312,12 +385,14 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     }
   };
 
-  // Keyboard shortcuts: H toggle dock, F focus selected piece, Escape clear menu/selection
+  // Keyboard shortcuts: Ctrl+Z undo, H toggle dock, F focus selected piece, Escape clear menu/selection/link
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setShowMoreMenu(false);
         setTubeMenu(null);
+        setLinkMode(false);
+        setLinkPortKeys([]);
         setSelectedNodeIds([]);
         setEditingNode(false);
         return;
@@ -325,6 +400,11 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       const k = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && k === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        undoRef.current();
+        return;
+      }
       if (k === 'h') {
         setDockOpen((v) => !v);
       } else if (k === 'f') {
@@ -365,7 +445,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0xeef2f6);
-    scene.fog = new THREE.Fog(0xeef2f6, 36, 120);
+    scene.fog = new THREE.Fog(0xeef2f6, 70, 220);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
     const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
@@ -375,8 +455,8 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     const camera = new THREE.PerspectiveCamera(
       42,
       (mount.clientWidth || 800) / Math.max(1, mount.clientHeight || 520),
-      0.08,
-      250
+      0.015,
+      400
     );
     camera.position.set(5.5, 4.8, 7.6);
 
@@ -385,11 +465,12 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     controls.dampingFactor = 0.08;
     controls.enableRotate = true;
     controls.enableZoom = true;
+    controls.zoomSpeed = 1.35;
     controls.enablePan = true;
     controls.screenSpacePanning = true;
     controls.panSpeed = 1.15;
-    controls.minDistance = 0.25;
-    controls.maxDistance = 80;
+    controls.minDistance = 0.06;
+    controls.maxDistance = 180;
     // Allow orbiting freely above AND underneath pipes, water heaters & sinks
     controls.maxPolarAngle = Math.PI * 0.98;
     controls.minPolarAngle = 0.02;
@@ -530,8 +611,11 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     controls.addEventListener('start', () => {
       camAnimActive = false;
     });
+    controls.addEventListener('change', () => {
+      camTargetRef.current.copy(controls.target);
+    });
 
-    // Pointer picking + direct 3D gizmo dragging (rotate accessories, bend tubes, drag tube endpoints)
+    // Pointer picking + direct 3D gizmo dragging (rotate accessories, bend tubes, drag tube endpoints, move free pieces)
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     const dragPlane = new THREE.Plane();
@@ -544,7 +628,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     let activeDrag:
       | null
       | {
-          type: 'rotate' | 'bend' | 'endpoint';
+          type: 'rotate' | 'bend' | 'endpoint' | 'move';
           nodeId: string;
           center: THREE.Vector3;
           inVec: { x: number; y: number; z: number };
@@ -587,7 +671,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       const gHits = raycaster.intersectObjects(gizmoGroup.children, true);
       const gizmoHit = gHits.find((h) => typeof h.object.userData?.gizmoType === 'string');
       if (gizmoHit && layoutRef.current) {
-        const gType = gizmoHit.object.userData.gizmoType as 'rotate' | 'bend' | 'endpoint';
+        const gType = gizmoHit.object.userData.gizmoType as 'rotate' | 'bend' | 'endpoint' | 'move';
         const nodeId = String(gizmoHit.object.userData.nodeId || '');
         const pl = layoutRef.current.byId.get(nodeId);
         if (pl) {
@@ -615,6 +699,16 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
               new THREE.Vector3(inVec.x, inVec.y, inVec.z).normalize(),
               center
             );
+          } else if (gType === 'move') {
+            const anchor = new THREE.Vector3(pl.start.x, pl.start.y + 0.38, pl.start.z);
+            if (e.shiftKey) {
+              camera.getWorldDirection(camDir);
+              camDir.y = 0;
+              if (camDir.lengthSq() < 1e-6) camDir.set(0, 0, -1);
+              dragPlane.setFromNormalAndCoplanarPoint(camDir.normalize().negate(), anchor);
+            } else {
+              dragPlane.setFromNormalAndCoplanarPoint(new THREE.Vector3(0, 1, 0), anchor);
+            }
           } else {
             camera.getWorldDirection(camDir);
             const anchor =
@@ -900,6 +994,35 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
             onChangeNetworkRef.current(activeDrag.lastNetwork);
           });
         }
+      } else if (drag.type === 'move') {
+        const snap = (v: number) => Math.round(v * 20) / 20;
+        const nextPos = e.shiftKey
+          ? {
+              x: drag.startPt.x,
+              y: Math.max(0.1, snap(hitPoint.y - 0.38)),
+              z: drag.startPt.z,
+            }
+          : {
+              x: snap(hitPoint.x),
+              y: drag.startPt.y,
+              z: snap(hitPoint.z),
+            };
+        const nextNodes = curNet.nodes.map((n) =>
+          n.id === drag.nodeId ? { ...n, freePos: nextPos } : n
+        );
+        drag.lastNetwork = { ...curNet, nodes: nextNodes };
+        setDragHud({
+          text: `Position X ${nextPos.x.toFixed(2)} · Y ${nextPos.y.toFixed(2)} · Z ${nextPos.z.toFixed(2)} m (Maj : hauteur)`,
+          tone: 'ok',
+        });
+        if (!drag.rafPending) {
+          drag.rafPending = true;
+          requestAnimationFrame(() => {
+            if (!activeDrag) return;
+            drag.rafPending = false;
+            onChangeNetworkRef.current(activeDrag.lastNetwork);
+          });
+        }
       }
     };
 
@@ -1106,8 +1229,8 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       if (pieceHit) {
         const pt = pieceHit.point;
         const offset = camera.position.clone().sub(controls.target);
-        const targetDist = Math.min(offset.length(), 3.2);
-        const newPos = pt.clone().add(offset.normalize().multiplyScalar(Math.max(1.0, targetDist)));
+        const targetDist = Math.min(offset.length(), 2.8);
+        const newPos = pt.clone().add(offset.normalize().multiplyScalar(Math.max(0.35, targetDist)));
         setCamGoalRef.current?.(newPos, pt.clone());
       }
     };
@@ -1182,27 +1305,30 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     gizmoGroup.clear();
 
     const activeKey = activePort ? `${activePort.nodeId}:${activePort.portIndex}` : null;
+    const linkSet = new Set(linkPortKeys);
 
     for (const pl of layout.placements) {
       const mesh = buildPlacementMesh(pl, mats, selectedNodeIdSet.has(pl.node.id));
       group.add(mesh);
 
-      // Show clickable port rings on open ports, collector outlets, chauffe-eau hot outlet & dual fixture waiting inlets
+      // Show clickable port rings on open ports, collector outlets, chauffe-eau hot outlet, detached inlets & waiting fixture inlets
       for (const p of pl.ports) {
+        const pk = `${p.nodeId}:${p.portIndex}`;
         if (
           p.role === 'fixture_target' ||
           !p.occupiedById ||
           pl.node.kind === 'collecteur' ||
-          pl.node.kind === 'te'
+          pl.node.kind === 'te' ||
+          linkSet.has(pk)
         ) {
-          const isAct = `${p.nodeId}:${p.portIndex}` === activeKey;
-          group.add(buildPortMarkerMesh(p, mats, isAct));
+          const isAct = !linkMode && pk === activeKey;
+          group.add(buildPortMarkerMesh(p, mats, isAct, linkSet.has(pk)));
         }
       }
     }
 
-    // Show interactive mouse drag gizmos on the single selected piece
-    if (selectedNodeIds.length === 1) {
+    // Show interactive mouse drag gizmos on the single selected piece (hidden while picking ports in Relier mode)
+    if (!linkMode && selectedNodeIds.length === 1) {
       const selPl = layout.byId.get(selectedNodeIds[0]);
       if (selPl) {
         const gMesh = buildGizmoHandlesMesh(selPl, mats);
@@ -1211,7 +1337,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     }
 
     requestRenderRef.current?.();
-  }, [layout, selectedNodeIdSet, selectedNodeIds, activePort]);
+  }, [layout, selectedNodeIdSet, selectedNodeIds, activePort, linkMode, linkPortKeys]);
 
   // Smooth camera preset framing + focus on any selected piece or active port
   const frameCamera = useCallback(
@@ -1246,7 +1372,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     const cy = (pl.start.y + pl.end.y) / 2;
     const cz = (pl.start.z + pl.end.z) / 2;
     const span = Math.max(0.8, Math.hypot(pl.end.x - pl.start.x, pl.end.y - pl.start.y, pl.end.z - pl.start.z));
-    const dist = Math.max(1.6, span * 1.9);
+    const dist = Math.max(0.9, span * 1.9);
     _targetVec.set(cx, cy, cz);
     _camGoal.set(cx + dist * 0.62, cy + dist * 0.45, cz + dist * 0.72);
     setCamGoalRef.current?.(_camGoal.clone(), _targetVec.clone());
@@ -1263,52 +1389,91 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   }, [frameCamera]);
 
   const commitNetwork = (next: BuilderNetwork) => {
-    setHistory((prev) => [...prev.slice(-39), network]);
+    onChangeHistory((prev) => [...prev.slice(-39), network]);
     onChangeNetwork(next);
   };
 
   const handleUndo = () => {
     if (history.length === 0) return;
     const prev = history[history.length - 1];
-    setHistory((h) => h.slice(0, -1));
+    onChangeHistory((h) => h.slice(0, -1));
     onChangeNetwork(prev);
     setSelectedNodeIds([]);
     setEditingNode(false);
+    setLinkPortKeys([]);
+    setRouteNotice(`Annulé (${Math.max(0, history.length - 1)} retour(s) restant(s))`);
+  };
+  undoRef.current = handleUndo;
+
+  const computeNextFreePos = (): { x: number; y: number; z: number } => {
+    const t = camTargetRef.current;
+    const base = {
+      x: Math.round(t.x * 2) / 2,
+      y: 0.45,
+      z: Math.round(t.z * 2) / 2,
+    };
+    const occupied = layout.placements.map((p) => p.start);
+    let candidate = { ...base };
+    let attempts = 0;
+    while (
+      attempts < 16 &&
+      occupied.some((p) => Math.hypot(p.x - candidate.x, p.z - candidate.z) < 0.75)
+    ) {
+      attempts++;
+      const col = attempts % 4;
+      const row = Math.floor(attempts / 4);
+      candidate = {
+        x: Math.round((base.x + col * 1.1) * 2) / 2,
+        y: 0.45,
+        z: Math.round((base.z + row * 1.1) * 2) / 2,
+      };
+    }
+    return candidate;
   };
 
   const handleAddPiece = () => {
-    if (!activePort) return;
+    const isFree = freeInsertMode || !activePort;
+    if (!isFree && !activePort) return;
+    const baseDir: DirKey = isFree ? (addKind === 'tube' ? nextDir : '+x') : activePort!.dir;
+    const parentId = isFree ? null : activePort!.nodeId;
+    const parentPort = isFree ? 0 : activePort!.portIndex;
+    const freePos = isFree ? computeNextFreePos() : undefined;
+
     const id = 'b-' + Date.now();
-    const validPerp = perpendicularDirs(activePort.dir);
     let node: BuilderNode;
 
     if (addKind === 'tube') {
       const len = Math.max(0.15, Math.min(40, Number(tubeLen) || 1));
       node = {
         id,
-        parentId: activePort.nodeId,
-        parentPort: activePort.portIndex,
+        parentId,
+        parentPort,
+        ...(freePos ? { freePos } : {}),
         kind: 'tube',
         label: `Tube ${len} m Ø${tubeDia}`,
         water: waterType,
         diameter: tubeDia,
         lengthM: len,
-        dir: nextDir,
+        dir: isFree ? nextDir : nextDir,
         finish: tubeFinish,
       };
     } else if (addKind === 'coude') {
-      const inVec = activePort.dirVec || {
-        x: activePort.dir === '+x' ? 1 : activePort.dir === '-x' ? -1 : 0,
-        y: activePort.dir === '+y' ? 1 : activePort.dir === '-y' ? -1 : 0,
-        z: activePort.dir === '+z' ? 1 : activePort.dir === '-z' ? -1 : 0,
-      };
+      const inVec =
+        !isFree && activePort?.dirVec
+          ? activePort.dirVec
+          : {
+              x: baseDir === '+x' ? 1 : baseDir === '-x' ? -1 : 0,
+              y: baseDir === '+y' ? 1 : baseDir === '-y' ? -1 : 0,
+              z: baseDir === '+z' ? 1 : baseDir === '-z' ? -1 : 0,
+            };
       const deg = normalizeAngleDeg(elbowAngleDeg);
       const outVec = elbowOutVecFromAngle(inVec, deg);
       const dirKey = nearestDirKey(outVec);
       node = {
         id,
-        parentId: activePort.nodeId,
-        parentPort: activePort.portIndex,
+        parentId,
+        parentPort,
+        ...(freePos ? { freePos } : {}),
         kind: 'coude',
         label: `Coude 90° ${formatElbowAngleShort(deg, inVec)}`,
         water: waterType,
@@ -1318,73 +1483,106 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         ...(reducedDia && reducedDia !== tubeDia ? { reducedTo: reducedDia } : {}),
       };
     } else if (addKind === 'te') {
-      const relOpts = getRelativeDirOptions(activePort.dir);
+      const relOpts = getRelativeDirOptions(baseDir);
       const picked = relOpts.find((o) => o.key === nextDir) || relOpts[0];
       const brDia = reducedDia || tubeDia;
       node = {
         id,
-        parentId: activePort.nodeId,
-        parentPort: activePort.portIndex,
+        parentId,
+        parentPort,
+        ...(freePos ? { freePos } : {}),
         kind: 'te',
         label: `Té ${tubeDia}×${brDia}×${tubeDia}`,
         water: waterType,
         diameter: tubeDia,
-        dir: activePort.dir,
+        dir: baseDir,
         branchDir: picked.key,
         ...(reducedDia && reducedDia !== tubeDia ? { reducedTo: reducedDia } : {}),
       };
     } else if (addKind === 'vanne') {
       node = {
         id,
-        parentId: activePort.nodeId,
-        parentPort: activePort.portIndex,
+        parentId,
+        parentPort,
+        ...(freePos ? { freePos } : {}),
         kind: 'vanne',
         label: `Vanne d’arrêt Ø${tubeDia}`,
         water: waterType,
         diameter: tubeDia,
-        dir: activePort.dir,
+        dir: baseDir,
       };
     } else if (addKind === 'collecteur') {
       const ways = Math.max(2, Math.min(8, colWays));
-      const outletDir = resolveCollectorOutletDir(activePort.dir, colOutletDir);
+      const outletDir = resolveCollectorOutletDir(baseDir, colOutletDir);
       node = {
         id,
-        parentId: activePort.nodeId,
-        parentPort: activePort.portIndex,
+        parentId,
+        parentPort,
+        ...(freePos ? { freePos } : {}),
         kind: 'collecteur',
         label: `Collecteur ${ways} voies M/F`,
         water: waterType,
         diameter: tubeDia,
-        dir: activePort.dir,
+        dir: baseDir,
         outletDir,
         collectorInletGender: colInletGender,
         ways,
         integratedValves: colIntegrated,
       };
     } else {
-      const customName = termLabel.trim();
+    const customName = termLabel.trim();
       const isCE = termType === 'chauffe_eau';
+      const isHydro = termType === 'groupe_hydro';
       node = {
         id,
-        parentId: activePort.nodeId,
-        parentPort: activePort.portIndex,
+        parentId,
+        parentPort,
+        ...(freePos ? { freePos } : {}),
         kind: 'raccord',
         label: customName || TERMINAL_FIXTURE_LABELS[termType],
-        // Water heater inlet is always cold water (EF); its hot outlet (EC) is created automatically
-        water: isCE ? 'f' : waterType,
-        diameter: tubeDia,
-        dir: activePort.dir,
+        // Water heater inlet and groupe hydrophore outlet are always cold water (EF)
+        water: isCE || isHydro ? 'f' : waterType,
+        diameter: isHydro ? '26' : tubeDia,
+        dir: baseDir,
         terminalType: termType,
+        mounting: termMounting,
+        wallSchell: termSchell,
       };
       setTermLabel('');
     }
 
-    const nextNet = { ...network, nodes: [...network.nodes, node] };
+    const extraNodes: BuilderNode[] = [];
+    if (node.kind === 'raccord' && node.terminalType === 'groupe_hydro') {
+      extraNodes.push({
+        id: 'b-vanne-hydro-' + Date.now(),
+        parentId: id,
+        parentPort: 0,
+        kind: 'vanne',
+        label: 'Vanne d’arrêt sortie groupe hydro F 1" (26×34)',
+        water: 'f',
+        diameter: '26',
+        dir: baseDir,
+        fittingMode: 'visser',
+      });
+    }
+
+    const nextNet = { ...network, nodes: [...network.nodes, node, ...extraNodes] };
     commitNetwork(nextNet);
     setSelectedNodeIds([id]);
-    setEditingNode(false);
+    setEditingNode(isFree);
 
-    if (node.kind === 'raccord' && node.terminalType === 'chauffe_eau') {
+    if (node.kind === 'raccord' && node.terminalType === 'groupe_hydro') {
+      const valveId = extraNodes[0]?.id;
+      if (valveId) setActivePortKey(`${valveId}:0`);
+      setWaterType('f');
+      setRouteNotice(
+        isFree
+          ? 'Groupe hydrophore (F 1") posé avec sa vanne de sortie — glissez le losange indigo pour déplacer'
+          : 'Groupe hydrophore (F 1") ajouté avec sa vanne d’arrêt de sortie'
+      );
+    } else if (isFree) {
+      setRouteNotice(`${node.label} placé librement — glissez le losange indigo pour le déplacer`);
+    } else if (node.kind === 'raccord' && node.terminalType === 'chauffe_eau') {
       // Automatically jump onto the mandatory hot-water outlet (Sortie EC)
       setActivePortKey(`${id}:0`);
       setWaterType('c');
@@ -1526,21 +1724,45 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     commitNetwork({ ...network, nodes: nextNodes });
   };
 
+  const handleConnectTwoPorts = () => {
+    if (linkPortKeys.length !== 2) return;
+    const portA = findPortByKey(linkPortKeys[0]);
+    const portB = findPortByKey(linkPortKeys[1]);
+    if (!portA || !portB) {
+      setLinkPortKeys([]);
+      return;
+    }
+    const res = connectTwoPorts(network, layout, portA, portB, tubeDia, tubeFinish);
+    if (!res) {
+      setRouteNotice('Impossible de relier ces deux sorties (déjà occupées ou identiques).');
+      return;
+    }
+    commitNetwork(res.nextNetwork);
+    setLinkPortKeys([]);
+    setLinkMode(false);
+    if (res.lastId) setSelectedNodeIds([res.lastId]);
+    setRouteNotice(
+      `Sorties reliées : ${res.totalMeters} m + ${res.elbowCount} coude${res.elbowCount > 1 ? 's' : ''}`
+    );
+  };
+
   const handleDeleteSelected = () => {
-    if (!selectedNode || !selectedNode.parentId) return;
+    if (!selectedNode || (!selectedNode.parentId && selectedNode.kind === 'compteur')) return;
     const toRemove = getDescendantIds(network, selectedNode.id);
-    const parentPortKey = `${selectedNode.parentId}:${selectedNode.parentPort}`;
+    const parentPortKey = selectedNode.parentId
+      ? `${selectedNode.parentId}:${selectedNode.parentPort}`
+      : null;
     commitNetwork({
       ...network,
       nodes: network.nodes.filter((n) => !toRemove.has(n.id)),
     });
     setSelectedNodeIds([]);
     setEditingNode(false);
-    setActivePortKey(parentPortKey);
+    if (parentPortKey) setActivePortKey(parentPortKey);
   };
 
   const handleBatchDelete = () => {
-    const removable = selectedNodes.filter((n) => Boolean(n.parentId));
+    const removable = selectedNodes.filter((n) => Boolean(n.parentId) || n.kind !== 'compteur');
     if (removable.length === 0) return;
     const toRemove = new Set<string>();
     for (const n of removable) {
@@ -1623,16 +1845,45 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
             type="button"
             onClick={handleUndo}
             disabled={history.length === 0}
-            className="ml-0.5 inline-flex items-center justify-center w-6 h-6 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md disabled:opacity-30 cursor-pointer transition-colors"
-            title="Annuler la dernière action"
+            className="ml-0.5 inline-flex items-center gap-1 px-1.5 h-6 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md disabled:opacity-30 cursor-pointer transition-colors"
+            title={`Annuler (Ctrl+Z) · ${history.length}/40 mouvements disponibles`}
             aria-label="Annuler"
           >
             <Undo2 className="w-3.5 h-3.5" />
+            {history.length > 0 && (
+              <span className="text-[10px] font-mono tabular-nums font-semibold text-slate-500">
+                {history.length}
+              </span>
+            )}
           </button>
         </div>
 
-        {/* Top-right: primary action + Liste + overflow menu */}
+        {/* Top-right: Relier toggle + primary action + Liste + overflow menu */}
         <div className="pointer-events-auto relative inline-flex items-center gap-1 bg-white border border-slate-200 rounded-lg shadow-sm p-1">
+          <button
+            type="button"
+            onClick={() => {
+              setShowMoreMenu(false);
+              setLinkMode((v) => {
+                const next = !v;
+                if (!next) setLinkPortKeys([]);
+                else {
+                  setSelectedNodeIds([]);
+                  setEditingNode(false);
+                }
+                return next;
+              });
+            }}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md cursor-pointer whitespace-nowrap transition-colors ${
+              linkMode
+                ? 'bg-violet-600 text-white hover:bg-violet-700'
+                : 'text-violet-700 bg-violet-50 hover:bg-violet-100'
+            }`}
+            title="Cliquer sur 2 sorties libres en 3D puis sur « Relier » pour les raccorder"
+          >
+            <Link2 className="w-3.5 h-3.5" />
+            <span>Relier</span>
+          </button>
           <button
             type="button"
             onClick={() => onProjectToSchema(network)}
@@ -1837,13 +2088,63 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
         </div>
       )}
 
+      {/* Floating Relier bar when picking 2 ports to connect */}
+      {linkMode && (
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 flex flex-wrap items-center justify-center gap-2 bg-white border border-violet-300 rounded-lg shadow-lg px-3 py-2 max-w-[94vw]">
+          <span className="text-xs font-semibold text-violet-800 whitespace-nowrap">
+            {linkPortKeys.length === 0
+              ? '1. Cliquez sur la 1ʳᵉ sortie'
+              : linkPortKeys.length === 1
+              ? '2. Cliquez sur la 2ᵉ sortie'
+              : (() => {
+                  const p1 = findPortByKey(linkPortKeys[0]);
+                  const p2 = findPortByKey(linkPortKeys[1]);
+                  const l1 = p1 ? layout.byId.get(p1.nodeId)?.node.label || 'Sortie 1' : 'Sortie 1';
+                  const l2 = p2 ? layout.byId.get(p2.nodeId)?.node.label || 'Sortie 2' : 'Sortie 2';
+                  return `${l1} (${p1?.label || ''}) → ${l2} (${p2?.label || ''})`;
+                })()}
+          </span>
+          {linkPortKeys.length === 2 && (
+            <>
+              <select
+                value={tubeDia}
+                onChange={(e) => setTubeDia(e.target.value as BuilderDiameter)}
+                className="px-1.5 py-1 text-[11px] font-mono bg-white border border-slate-300 rounded-md"
+              >
+                {BUILDER_DIAMETERS.map((d) => (
+                  <option key={d} value={d}>Ø{d}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleConnectTwoPorts}
+                className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-700 rounded-md cursor-pointer whitespace-nowrap"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                Relier
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setLinkMode(false);
+              setLinkPortKeys([]);
+            }}
+            className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 rounded-md cursor-pointer"
+          >
+            Annuler
+          </button>
+        </div>
+      )}
+
       {/* Empty state overlay when the 3D network has been reset to 0 pieces */}
       {network.nodes.length === 0 && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
           <div className="pointer-events-auto bg-white border border-slate-200 rounded-xl shadow-lg p-5 max-w-sm w-full text-center space-y-3">
             <h2 className="text-sm font-semibold text-[#0F2F57]">Réseau 3D vierge</h2>
             <p className="text-xs text-slate-600">
-              Choisissez un point de départ pour construire le réseau (synchronisé en direct avec le schéma 2D).
+              Choisissez un point de départ, ou placez des pièces libres à relier ensuite.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
               <button
@@ -1853,6 +2154,40 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
               >
                 <Plus className="w-3.5 h-3.5" />
                 Choisir un départ
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = 'b-' + Date.now();
+                  commitNetwork({
+                    ...network,
+                    nodes: [
+                      {
+                        id,
+                        parentId: null,
+                        parentPort: 0,
+                        freePos: { x: 0, y: 0.45, z: 0 },
+                        kind: 'collecteur',
+                        label: 'Collecteur 4 voies M/F',
+                        water: 'f',
+                        diameter: '20',
+                        dir: '+x',
+                        outletDir: '+z',
+                        collectorInletGender: 'femelle',
+                        ways: 4,
+                        integratedValves: true,
+                      },
+                    ],
+                  });
+                  setFreeInsertMode(true);
+                  setSelectedNodeIds([id]);
+                  setEditingNode(false);
+                  setDockOpen(true);
+                  setTimeout(() => frameCamera('iso'), 40);
+                }}
+                className="px-3 py-2 text-xs font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-md cursor-pointer"
+              >
+                Pièce libre
               </button>
               <button
                 type="button"
@@ -1912,11 +2247,37 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                     </span>
                   </div>
                 ) : (
-                  <label className="flex items-center gap-2 min-w-0 flex-1 max-w-md">
-                    <span className="text-[11px] font-medium text-slate-500 shrink-0">
-                      Départ
-                    </span>
-                    {layout.openPorts.length === 0 ? (
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <div className="inline-flex items-center p-0.5 bg-slate-200/70 rounded-md shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setFreeInsertMode(false)}
+                        className={`px-2 py-0.5 text-[11px] font-medium rounded cursor-pointer transition-colors ${
+                          !freeInsertMode
+                            ? 'bg-white text-[#174A86] shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Raccorder
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFreeInsertMode(true)}
+                        className={`px-2 py-0.5 text-[11px] font-medium rounded cursor-pointer transition-colors ${
+                          freeInsertMode
+                            ? 'bg-indigo-600 text-white shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                        title="Placer une pièce indépendante dans l’espace 3D puis la relier ensuite"
+                      >
+                        Pièce libre
+                      </button>
+                    </div>
+                    {freeInsertMode ? (
+                      <span className="text-[11px] text-indigo-700 font-medium truncate">
+                        Placement indépendant (glissez le losange indigo pour déplacer)
+                      </span>
+                    ) : layout.openPorts.length === 0 ? (
                       <span className="text-xs text-amber-700 font-medium truncate">
                         Aucune sortie libre
                       </span>
@@ -1933,7 +2294,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                             ? `${breadcrumb.map((b) => b.label).join(' → ')}${activePort ? ` → ${activePort.label}` : ''}`
                             : undefined
                         }
-                        className="min-w-0 flex-1 px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded-md truncate cursor-pointer"
+                        className="min-w-0 flex-1 max-w-xs px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded-md truncate cursor-pointer"
                       >
                         {layout.openPorts.map((p) => {
                           const key = `${p.nodeId}:${p.portIndex}`;
@@ -1956,7 +2317,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                         })}
                       </select>
                     )}
-                  </label>
+                  </div>
                 )}
               </div>
 
@@ -2001,7 +2362,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                   n.kind === 'vanne' ||
                   n.kind === 'collecteur'
               );
-              const canDeleteAny = selectedNodes.some((n) => Boolean(n.parentId));
+              const canDeleteAny = selectedNodes.some((n) => Boolean(n.parentId) || n.kind !== 'compteur');
               const commonDia = selectedNodes.every((n) => n.diameter === selectedNodes[0].diameter)
                 ? selectedNodes[0].diameter
                 : '';
@@ -2529,6 +2890,45 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                   </label>
                 )}
 
+                {selectedNode.kind === 'raccord' && (() => {
+                  const tt = selectedNode.terminalType || 'raccord_f_15_21';
+                  const spec = TERMINAL_FIXTURE_SPEC[tt];
+                  const curMount = selectedNode.mounting ?? spec.defaultMounting;
+                  const curSchell = selectedNode.wallSchell ?? spec.defaultSchell;
+                  return (
+                    <>
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                        Pose
+                        <select
+                          value={curMount}
+                          onChange={(e) =>
+                            handleUpdateSelected({ mounting: e.target.value as OutletMounting })
+                          }
+                          className="px-2 py-1 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                        >
+                          {(Object.keys(MOUNTING_LABELS) as OutletMounting[]).map((k) => (
+                            <option key={k} value={k}>
+                              {MOUNTING_LABELS[k]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label
+                        className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none"
+                        title={spec.schellLabel}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={curSchell}
+                          onChange={(e) => handleUpdateSelected({ wallSchell: e.target.checked })}
+                          className="w-3.5 h-3.5 rounded border-slate-300 text-[#174A86]"
+                        />
+                        {spec.schellShortLabel}
+                      </label>
+                    </>
+                  );
+                })()}
+
                 {(selectedNode.kind === 'vanne' || selectedNode.kind === 'raccord' || selectedNode.kind === 'compteur') && (
                   <span className="text-xs text-slate-500">
                     {selectedNode.kind === 'raccord' && selectedNode.terminalType === 'chauffe_eau'
@@ -2536,13 +2936,45 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                       : selectedNode.kind === 'compteur'
                       ? `Départ ${selectedNode.startType === 'compteur_f_20_27' ? 'Femelle' : 'Mâle'} 3/4" (20×27)`
                       : selectedNode.kind === 'raccord' && isDualWaterFixture(selectedNode.terminalType)
-                      ? '1C + 1F · 1/2" (15×21) même plan'
+                      ? `1C + 1F · ${TERMINAL_FIXTURE_SPEC[selectedNode.terminalType!].threadLabel} même plan`
+                      : selectedNode.kind === 'raccord' && selectedNode.terminalType
+                      ? `Ø${selectedNode.diameter} · ${TERMINAL_FIXTURE_SPEC[selectedNode.terminalType].threadLabel}`
                       : `Ø${selectedNode.diameter} mm · ${selectedNode.water === 'c' ? 'Eau chaude' : 'Eau froide'}`}
                   </span>
                 )}
 
+                {!selectedNode.parentId && selectedNode.kind !== 'compteur' && (() => {
+                  const pos = selectedNode.freePos || layout.byId.get(selectedNode.id)?.start || { x: 0, y: 0.45, z: 0 };
+                  return (
+                    <div className="inline-flex items-center gap-1.5 text-[11px] text-indigo-700 bg-indigo-50 px-2 py-1 rounded-md">
+                      <span className="font-semibold">Libre</span>
+                      {(['x', 'y', 'z'] as const).map((ax) => (
+                        <label key={ax} className="inline-flex items-center gap-0.5 uppercase font-mono">
+                          {ax}
+                          <input
+                            type="number"
+                            step={0.1}
+                            value={Math.round(pos[ax] * 100) / 100}
+                            onChange={(e) => {
+                              const v = Number(e.target.value);
+                              if (!Number.isFinite(v)) return;
+                              handleUpdateSelected({
+                                freePos: {
+                                  ...pos,
+                                  [ax]: ax === 'y' ? Math.max(0.1, v) : v,
+                                },
+                              });
+                            }}
+                            className="w-12 px-1 py-0.5 text-[11px] bg-white border border-indigo-200 rounded text-slate-900 text-right"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  );
+                })()}
+
                 <div className="ml-auto flex items-center gap-1.5">
-                  {selectedNode.parentId && (
+                  {(selectedNode.parentId || selectedNode.kind !== 'compteur') && (
                     <button
                       type="button"
                       onClick={handleDeleteSelected}
@@ -2891,14 +3323,20 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                     </>
                   )}
 
-                  {addKind === 'raccord' && (
+                  {addKind === 'raccord' && (() => {
+                    const spec = TERMINAL_FIXTURE_SPEC[termType];
+                    return (
                     <>
                       <select
                         value={termType}
                         onChange={(e) => {
                           const next = e.target.value as TerminalFixtureType;
+                          const nextSpec = TERMINAL_FIXTURE_SPEC[next];
                           setTermType(next);
                           setTubeDia(TERMINAL_DEFAULT_DIAMETER[next]);
+                          setTermMounting(nextSpec.defaultMounting);
+                          setTermSchell(nextSpec.defaultSchell);
+                          if (nextSpec.forceColdWater) setWaterType('f');
                         }}
                         className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md max-w-[210px]"
                       >
@@ -2908,36 +3346,53 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                           </option>
                         ))}
                       </select>
+                      <select
+                        value={termMounting}
+                        onChange={(e) => setTermMounting(e.target.value as OutletMounting)}
+                        className="px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                        title="Type de pose / encastrement"
+                      >
+                        {(Object.keys(MOUNTING_LABELS) as OutletMounting[]).map((k) => (
+                          <option key={k} value={k}>
+                            {MOUNTING_LABELS[k]}
+                          </option>
+                        ))}
+                      </select>
+                      <label
+                        className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none whitespace-nowrap"
+                        title={spec.schellLabel}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={termSchell}
+                          onChange={(e) => setTermSchell(e.target.checked)}
+                          className="w-3.5 h-3.5 rounded border-slate-300 text-[#174A86]"
+                        />
+                        {spec.schellShortLabel}
+                      </label>
                       <input
                         type="text"
                         value={termLabel}
                         onChange={(e) => setTermLabel(e.target.value)}
                         placeholder="Nom optionnel"
-                        className="w-32 px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                        className="w-28 px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
                       />
-                      {termType === 'chauffe_eau' && (
-                        <span className="text-[11px] text-slate-500 whitespace-nowrap">
-                          EF + EC sous le ballon
-                        </span>
-                      )}
-                      {isDualWaterFixture(termType) && (
-                        <span className="text-[11px] text-slate-500 whitespace-nowrap">
-                          {termType === 'lavabo' || termType === 'evier'
-                            ? '1C + 1F · Vannes Schell'
-                            : '1C + 1F'}
-                        </span>
-                      )}
                     </>
-                  )}
+                    );
+                  })()}
 
                   <button
                     type="button"
                     onClick={handleAddPiece}
-                    disabled={!activePort}
-                    className="ml-auto inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-[#174A86] rounded-md hover:bg-[#123c6e] disabled:opacity-40 cursor-pointer whitespace-nowrap transition-colors"
+                    disabled={!freeInsertMode && !activePort}
+                    className={`ml-auto inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white rounded-md disabled:opacity-40 cursor-pointer whitespace-nowrap transition-colors ${
+                      freeInsertMode
+                        ? 'bg-indigo-600 hover:bg-indigo-700'
+                        : 'bg-[#174A86] hover:bg-[#123c6e]'
+                    }`}
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    Ajouter
+                    {freeInsertMode ? 'Poser libre' : 'Ajouter'}
                   </button>
                 </div>
               </div>
@@ -3066,7 +3521,14 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                 </label>
                 <select
                   value={blankStart}
-                  onChange={(e) => setBlankStart(e.target.value as StartFixtureType)}
+                  onChange={(e) => {
+                    const next = e.target.value as StartFixtureType;
+                    setBlankStart(next);
+                    if (next === 'groupe_hydro_f_26_34') {
+                      setBlankDia('26');
+                      setBlankWater('f');
+                    }
+                  }}
                   className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-md"
                 >
                   {(Object.keys(START_FIXTURE_LABELS) as StartFixtureType[]).map((k) => (
@@ -3137,7 +3599,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                     const blank = createBlankNetwork(blankStart, blankDia, blankWater);
                     resetTransientState();
                     onChangeNetwork(blank);
-                    setActivePortKey(`${blank.nodes[0].id}:0`);
+                    setActivePortKey(`${blank.nodes[blank.nodes.length - 1].id}:0`);
                     setShowBlankModal(false);
                     setTimeout(() => frameCamera('iso'), 40);
                   }}

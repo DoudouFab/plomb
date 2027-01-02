@@ -4,8 +4,10 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Minus,
   Plus,
   Printer,
+  RotateCcw,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -14,6 +16,7 @@ import {
   DP_BASE,
   computeCoilPlan,
   dpSearchUrl,
+  getSchellValveForOutlet,
   matchCatalogItem,
 } from '../data/catalog';
 import { AuditSummary, getReducedDim } from '../data/defaultSchema';
@@ -47,12 +50,15 @@ interface ComputedLine {
   rawQty: number;
   rawUnit: string;
   purchaseQty: number;
+  ownedQty: number;
+  buyQty: number;
   purchaseUnit: string;
   helperNote?: string;
   matchedItem?: CatalogItem;
   candidates: CatalogItem[];
   unitPriceTtc: number;
   subtotalTtc: number;
+  ownedValueTtc: number;
   bought: boolean;
   url: string;
   isPriceCustom: boolean;
@@ -165,6 +171,8 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
           rawQty: Math.round(info.m * 100) / 100,
           rawUnit: 'm',
           purchaseQty,
+          ownedQty: 0,
+          buyQty: purchaseQty,
           purchaseUnit,
           helperNote:
             prefs.wasteMarginPct > 0
@@ -174,6 +182,7 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
           candidates,
           unitPriceTtc,
           subtotalTtc: Math.round(purchaseQty * unitPriceTtc * 100) / 100,
+          ownedValueTtc: 0,
           bought: Boolean(state.S.ok[key]),
           url: chosenItem?.url || dpSearchUrl(key),
           isPriceCustom: customPrice !== undefined,
@@ -228,11 +237,14 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
           rawQty: f.q,
           rawUnit: 'pc',
           purchaseQty: f.q,
+          ownedQty: 0,
+          buyQty: f.q,
           purchaseUnit: 'pc',
           matchedItem,
           candidates,
           unitPriceTtc,
           subtotalTtc: Math.round(f.q * unitPriceTtc * 100) / 100,
+          ownedValueTtc: 0,
           bought: Boolean(state.S.ok[key]),
           url: matchedItem?.url || dpSearchUrl(`${key} multicouche sertir`),
           isPriceCustom: customPrice !== undefined,
@@ -271,11 +283,14 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
           rawQty: c.q,
           rawUnit: 'pc',
           purchaseQty: c.q,
+          ownedQty: 0,
+          buyQty: c.q,
           purchaseUnit: 'pc',
           matchedItem,
           candidates,
           unitPriceTtc,
           subtotalTtc: Math.round(c.q * unitPriceTtc * 100) / 100,
+          ownedValueTtc: 0,
           bought: Boolean(state.S.ok[key]),
           url: matchedItem?.url || dpSearchUrl(`collecteur laiton vanne ${c.v} voies`),
           isPriceCustom: customPrice !== undefined,
@@ -301,6 +316,8 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
         rawQty: audit.valvesStandalone,
         rawUnit: 'pc',
         purchaseQty: audit.valvesStandalone,
+        ownedQty: 0,
+        buyQty: audit.valvesStandalone,
         purchaseUnit: 'pc',
         helperNote:
           audit.valvesGrouped > 0
@@ -310,6 +327,7 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
         candidates,
         unitPriceTtc,
         subtotalTtc: Math.round(audit.valvesStandalone * unitPriceTtc * 100) / 100,
+        ownedValueTtc: 0,
         bought: Boolean(state.S.ok[key]),
         url: matchedItem?.url || dpSearchUrl('vanne arret laiton 1/4 tour'),
         isPriceCustom: customPrice !== undefined,
@@ -388,12 +406,15 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
           rawQty: def.q,
           rawUnit: 'pc',
           purchaseQty: def.q,
+          ownedQty: 0,
+          buyQty: def.q,
           purchaseUnit: 'pc',
           helperNote: def.note,
           matchedItem,
           candidates: racCandidates,
           unitPriceTtc,
           subtotalTtc: Math.round(def.q * unitPriceTtc * 100) / 100,
+          ownedValueTtc: 0,
           bought: Boolean(state.S.ok[def.key]),
           url: matchedItem?.url || dpSearchUrl(def.key),
           isPriceCustom: customPrice !== undefined,
@@ -460,6 +481,17 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
             `${o.name}${mountTag}`
           );
         }
+        if (o.wallSchell) {
+          const sv = getSchellValveForOutlet(o, catalog);
+          if (!sv.alreadyIncluded) {
+            pushOutletItem(
+              sv.label,
+              sv.qty,
+              sv.catalogId,
+              `${o.name}${mountTag}`
+            );
+          }
+        }
       }
 
       const fitCandidates = catalog.filter(
@@ -490,12 +522,15 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
             rawQty: info.qty,
             rawUnit: 'pc',
             purchaseQty: info.qty,
+            ownedQty: 0,
+            buyQty: info.qty,
             purchaseUnit: 'pc',
             helperNote: `Pour : ${previewSources}`,
             matchedItem,
             candidates: fitCandidates,
             unitPriceTtc,
             subtotalTtc: Math.round(info.qty * unitPriceTtc * 100) / 100,
+            ownedValueTtc: 0,
             bought: Boolean(state.S.ok[key]),
             url: matchedItem?.url || dpSearchUrl(info.label),
             isPriceCustom: customPrice !== undefined,
@@ -503,7 +538,21 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
         });
     }
 
-    return lines;
+    const ownedMap = prefs.ownedQty || {};
+    return lines.map((line) => {
+      const ownedQty = Math.max(0, Math.round((Number(ownedMap[line.key]) || 0) * 100) / 100);
+      const buyQty = Math.max(0, Math.round((line.purchaseQty - ownedQty) * 100) / 100);
+      const subtotalTtc = Math.round(buyQty * line.unitPriceTtc * 100) / 100;
+      const ownedValueTtc =
+        Math.round(Math.min(ownedQty, line.purchaseQty) * line.unitPriceTtc * 100) / 100;
+      return {
+        ...line,
+        ownedQty,
+        buyQty,
+        subtotalTtc,
+        ownedValueTtc,
+      };
+    });
   }, [state.S.L, state.S.C, state.S.O, state.S.ok, audit.valvesStandalone, audit.valvesGrouped, catalog, prefs]);
 
   const visibleItems = useMemo(() => {
@@ -522,12 +571,16 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
   const totals = useMemo(() => {
     let ttc = 0;
     let remainingTtc = 0;
+    let deductedTtc = 0;
     let boughtCount = 0;
+    let ownedItemsCount = 0;
     const totalCount = computedItems.length + state.S.X.length;
 
     for (const item of computedItems) {
       ttc += item.subtotalTtc;
-      if (item.bought) boughtCount += 1;
+      deductedTtc += item.ownedValueTtc;
+      if (item.ownedQty > 0) ownedItemsCount += 1;
+      if (item.bought || item.buyQty === 0) boughtCount += 1;
       else remainingTtc += item.subtotalTtc;
     }
 
@@ -543,10 +596,20 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
       ttc: Math.round(ttc * 100) / 100,
       ht: Math.round(ht * 100) / 100,
       remainingTtc: Math.round(remainingTtc * 100) / 100,
+      deductedTtc: Math.round(deductedTtc * 100) / 100,
+      ownedItemsCount,
       boughtCount,
       totalCount,
     };
   }, [computedItems, state.S.X, prefs.vatRate]);
+
+  const setOwnedQty = (key: string, nextVal: number) => {
+    const clean = Math.max(0, Math.round(nextVal * 100) / 100);
+    const nextMap = { ...(prefs.ownedQty || {}) };
+    if (clean <= 0) delete nextMap[key];
+    else nextMap[key] = clean;
+    updatePrefs({ ownedQty: nextMap });
+  };
 
   const allChecked =
     totals.totalCount > 0 && totals.boughtCount === totals.totalCount;
@@ -609,11 +672,14 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
   const handleExportCsv = () => {
     const rows: CsvRow[] = [
       ...computedItems.map((it) => ({
-        bought: it.bought,
+        bought: it.bought || it.buyQty === 0,
         category: CATEGORY_LABELS[it.category],
         article: it.matchedItem ? it.matchedItem.label : it.needLabel,
         sku: it.matchedItem?.sku || '',
-        quantity: `${it.purchaseQty} ${it.purchaseUnit}`,
+        quantity:
+          it.ownedQty > 0
+            ? `${it.buyQty} ${it.purchaseUnit} (besoin ${it.purchaseQty}, stock ${it.ownedQty})`
+            : `${it.buyQty} ${it.purchaseUnit}`,
         unitPriceTtc: it.unitPriceTtc,
         subtotalTtc: it.subtotalTtc,
         url: it.url,
@@ -638,12 +704,16 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
   const handleCopyText = async () => {
     const linesText = [
       `LISTE D'ACHAT — ${prefs.projectName || 'PlombPlan'} (discount-plomberie.com)`,
-      `Total estimé TTC : ${formatEur(totals.ttc)} | Reste : ${formatEur(totals.remainingTtc)}`,
+      `Total estimé TTC (net stock déduit) : ${formatEur(totals.ttc)} | Reste : ${formatEur(totals.remainingTtc)}${
+        totals.deductedTtc > 0 ? ` | Déjà en stock : ${formatEur(totals.deductedTtc)}` : ''
+      }`,
       '',
-      ...computedItems.map(
-        (it) =>
-          `${it.bought ? '[x]' : '[ ]'} ${it.purchaseQty} ${it.purchaseUnit} — ${it.matchedItem ? `${it.matchedItem.sku} ${it.matchedItem.label}` : it.needLabel} (${formatEur(it.subtotalTtc)})`
-      ),
+      ...computedItems.map((it) => {
+        const stockNote = it.ownedQty > 0 ? ` [stock: -${it.ownedQty}]` : '';
+        return `${it.bought || it.buyQty === 0 ? '[x]' : '[ ]'} ${it.buyQty} ${it.purchaseUnit}${stockNote} — ${
+          it.matchedItem ? `${it.matchedItem.sku} ${it.matchedItem.label}` : it.needLabel
+        } (${formatEur(it.subtotalTtc)})`;
+      }),
       ...state.S.X.map((x) => {
         const sub = (Number(x.q) || 0) * (Number(x.price) || 0);
         return `${x.ok ? '[x]' : '[ ]'} ${x.q} ${x.unit || 'pc'} — ${x.n || 'Article'} (${formatEur(sub)})`;
@@ -684,7 +754,7 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
         </div>
 
         {/* Budget KPI strip */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
           <div className="bg-white border border-slate-200 rounded-lg px-4 py-3">
             <div className="text-xs text-slate-500">Total estimé TTC</div>
             <div className="mt-1 text-xl font-semibold font-mono tabular-nums text-slate-900">
@@ -701,6 +771,12 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
             <div className="text-xs text-slate-500">Reste à acheter TTC</div>
             <div className="mt-1 text-xl font-semibold font-mono tabular-nums text-[#174A86]">
               {formatEur(totals.remainingTtc)}
+            </div>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-lg px-4 py-3">
+            <div className="text-xs text-slate-500">Déduit du stock</div>
+            <div className="mt-1 text-xl font-semibold font-mono tabular-nums text-emerald-700">
+              {formatEur(totals.deductedTtc)}
             </div>
           </div>
           <div className="bg-white border border-slate-200 rounded-lg px-4 py-3">
@@ -852,6 +928,17 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
             </div>
 
             <div className="flex items-center gap-4 text-xs">
+              {totals.ownedItemsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => updatePrefs({ ownedQty: {} })}
+                  className="inline-flex items-center gap-1 text-emerald-700 hover:text-emerald-900 font-medium"
+                  title="Remettre toutes les quantités possédées à 0"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Réinitialiser stock ({totals.ownedItemsCount})
+                </button>
+              )}
               <button
                 type="button"
                 onClick={toggleAllBought}
@@ -880,22 +967,24 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
           )}
 
           <div className="overflow-x-auto">
-            <table className="w-full text-xs border-collapse min-w-[960px]">
+            <table className="w-full text-xs border-collapse min-w-[1060px]">
               <thead>
                 <tr className="bg-slate-50 text-slate-500 border-b border-slate-200">
-                  <th className="px-3 py-2.5 text-center font-medium w-14">Fait</th>
+                  <th className="px-3 py-2.5 text-center font-medium w-12">Fait</th>
                   <th className="px-3 py-2.5 text-left font-medium">Besoin du schéma</th>
                   <th className="px-3 py-2.5 text-left font-medium">Référence Discount-Plomberie</th>
-                  <th className="px-3 py-2.5 text-right font-medium w-24">Qté</th>
-                  <th className="px-3 py-2.5 text-right font-medium w-28">Prix unit. TTC</th>
-                  <th className="px-3 py-2.5 text-right font-medium w-28">Sous-total TTC</th>
-                  <th className="no-print px-3 py-2.5 text-right font-medium w-20">Lien</th>
+                  <th className="px-3 py-2.5 text-right font-medium w-20">Besoin</th>
+                  <th className="px-3 py-2.5 text-center font-medium w-28">Possédé</th>
+                  <th className="px-3 py-2.5 text-right font-medium w-24">À acheter</th>
+                  <th className="px-3 py-2.5 text-right font-medium w-24">Prix u. TTC</th>
+                  <th className="px-3 py-2.5 text-right font-medium w-24">Sous-total</th>
+                  <th className="no-print px-3 py-2.5 text-right font-medium w-16">Lien</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {grouped.length === 0 && state.S.X.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                    <td colSpan={9} className="px-4 py-8 text-center text-slate-500">
                       Aucun article affiché avec ces filtres.
                     </td>
                   </tr>
@@ -904,7 +993,7 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
                   <React.Fragment key={group.cat}>
                     <tr className="bg-slate-50/60">
                       <td
-                        colSpan={7}
+                        colSpan={9}
                         className="px-3 py-1.5 text-xs font-semibold text-slate-700"
                       >
                         {group.label}
@@ -914,21 +1003,24 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
                       <tr
                         key={item.key}
                         className={
-                          item.bought ? 'bg-slate-50/60 opacity-65' : 'hover:bg-slate-50/60'
+                          item.bought || item.buyQty === 0
+                            ? 'bg-slate-50/60 opacity-70'
+                            : 'hover:bg-slate-50/60'
                         }
                       >
                         <td className="px-3 py-2 text-center">
                           <input
                             type="checkbox"
-                            checked={item.bought}
+                            checked={item.bought || item.buyQty === 0}
+                            disabled={item.buyQty === 0}
                             onChange={(e) => toggleBought(item.key, e.target.checked)}
-                            className="w-4 h-4 rounded border-slate-300 text-[#174A86] focus:ring-[#174A86]"
+                            className="w-4 h-4 rounded border-slate-300 text-[#174A86] focus:ring-[#174A86] disabled:accent-emerald-600"
                           />
                         </td>
                         <td className="px-3 py-2">
                           <div
                             className={`font-medium ${
-                              item.bought ? 'line-through text-slate-500' : 'text-slate-900'
+                              item.bought || item.buyQty === 0 ? 'line-through text-slate-500' : 'text-slate-900'
                             }`}
                           >
                             {item.needLabel}
@@ -954,7 +1046,7 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
                                   customUnitPrices: nextPrices,
                                 });
                               }}
-                              className="w-full max-w-[360px] px-2 py-1 text-xs bg-white border border-slate-200 rounded focus:outline-none focus:border-[#174A86]"
+                              className="w-full max-w-[320px] px-2 py-1 text-xs bg-white border border-slate-200 rounded focus:outline-none focus:border-[#174A86]"
                             >
                               {item.candidates.map((c) => (
                                 <option key={c.id} value={c.id}>
@@ -966,14 +1058,58 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
                             <span className="text-slate-400">Aucune référence associée</span>
                           )}
                         </td>
-                        <td className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap">
-                          <span className="font-semibold text-slate-900">
+                        <td className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap text-slate-600">
+                          <div>
                             {item.purchaseQty} {item.purchaseUnit}
-                          </span>
+                          </div>
                           {item.purchaseUnit !== item.rawUnit && (
-                            <div className="text-[11px] text-slate-500">
+                            <div className="text-[11px] text-slate-400">
                               ({item.rawQty} {item.rawUnit})
                             </div>
+                          )}
+                        </td>
+                        <td className="px-2 py-2 text-center">
+                          <div className="inline-flex items-center border border-slate-200 rounded bg-white overflow-hidden">
+                            <button
+                              type="button"
+                              onClick={() => setOwnedQty(item.key, item.ownedQty - 1)}
+                              className="p-1 text-slate-500 hover:bg-slate-50 disabled:opacity-30 cursor-pointer"
+                              disabled={item.ownedQty <= 0}
+                              aria-label="Diminuer le stock possédé"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <input
+                              type="number"
+                              min={0}
+                              step={1}
+                              value={item.ownedQty === 0 ? '' : item.ownedQty}
+                              placeholder="0"
+                              onChange={(e) => setOwnedQty(item.key, Number(e.target.value) || 0)}
+                              className={`w-10 px-1 py-0.5 text-xs text-center font-mono tabular-nums focus:outline-none ${
+                                item.ownedQty > 0 ? 'text-emerald-700 font-semibold' : 'text-slate-700'
+                              }`}
+                              title="Quantité déjà en votre possession (déduite du besoin)"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setOwnedQty(item.key, item.ownedQty + 1)}
+                              className="p-1 text-slate-500 hover:bg-slate-50 cursor-pointer"
+                              aria-label="Augmenter le stock possédé"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap">
+                          {item.buyQty === 0 ? (
+                            <span className="text-[11px] font-semibold text-emerald-700">
+                              En stock
+                            </span>
+                          ) : (
+                            <span className="font-semibold text-slate-900">
+                              {item.buyQty} {item.purchaseUnit}
+                            </span>
                           )}
                         </td>
                         <td className="px-3 py-2 text-right">
@@ -1024,7 +1160,7 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
 
                 {/* Manual extra items */}
                 <tr className="bg-slate-50/60">
-                  <td colSpan={7} className="px-3 py-1.5 text-xs font-semibold text-slate-700">
+                  <td colSpan={9} className="px-3 py-1.5 text-xs font-semibold text-slate-700">
                     Articles complémentaires (ajout manuel)
                   </td>
                 </tr>
@@ -1040,7 +1176,7 @@ export const ShoppingListView: React.FC<ShoppingListViewProps> = ({
                           className="w-4 h-4 rounded border-slate-300 text-[#174A86]"
                         />
                       </td>
-                      <td className="px-3 py-2" colSpan={2}>
+                      <td className="px-3 py-2" colSpan={4}>
                         <div className="flex items-center gap-2">
                           <input
                             type="text"

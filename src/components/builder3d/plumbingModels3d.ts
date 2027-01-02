@@ -4,6 +4,7 @@ import {
   DIR_VEC,
   DirKey,
   PortPlacement,
+  TERMINAL_FIXTURE_SPEC,
   Vec3Tuple,
   isDualWaterFixture,
 } from '../../types/builder3d';
@@ -173,10 +174,12 @@ export interface PlumbingMaterialLib {
   portHotWaiting: THREE.MeshStandardMaterial;
   portColdWaiting: THREE.MeshStandardMaterial;
   portConnected: THREE.MeshStandardMaterial;
+  portLinkSelected: THREE.MeshStandardMaterial;
   gizmoRing: THREE.MeshBasicMaterial;
   gizmoKnob: THREE.MeshStandardMaterial;
   gizmoBend: THREE.MeshStandardMaterial;
   gizmoEnd: THREE.MeshStandardMaterial;
+  gizmoMove: THREE.MeshStandardMaterial;
   dtuToolWarn: THREE.MeshStandardMaterial;
   dtuLimitWarn: THREE.MeshStandardMaterial;
   hitInvisible: THREE.MeshBasicMaterial;
@@ -316,6 +319,13 @@ export function createPlumbingMaterials(maxAnisotropy: number): PlumbingMaterial
       metalness: 0.2,
       roughness: 0.35,
     }),
+    portLinkSelected: new THREE.MeshStandardMaterial({
+      color: 0x7c3aed,
+      emissive: 0x6d28d9,
+      emissiveIntensity: 0.72,
+      metalness: 0.15,
+      roughness: 0.22,
+    }),
     gizmoRing: new THREE.MeshBasicMaterial({
       color: 0xf59e0b,
       transparent: true,
@@ -343,6 +353,13 @@ export function createPlumbingMaterials(maxAnisotropy: number): PlumbingMaterial
       emissiveIntensity: 0.5,
       metalness: 0.15,
       roughness: 0.25,
+    }),
+    gizmoMove: new THREE.MeshStandardMaterial({
+      color: 0x4f46e5,
+      emissive: 0x4338ca,
+      emissiveIntensity: 0.55,
+      metalness: 0.18,
+      roughness: 0.24,
     }),
     dtuToolWarn: new THREE.MeshStandardMaterial({
       color: 0xf59e0b,
@@ -441,7 +458,117 @@ export function buildPlacementMesh(
   const r = radiusForDiameter(node.diameter);
   const accentMat = isSelected ? mats.highlightSelected : null;
 
+  const buildGroupeHydroLocal = () => {
+    const local = new THREE.Group();
+    const len = FITTING_LENGTH.groupeHydro;
+    const bodyMat = accentMat || mats.meterBody;
+
+    // Horizontal blue pressure tank (ballon) with rounded end caps
+    const tank = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.155, 0.155, 0.42, 24),
+      bodyMat
+    );
+    tank.position.set(0, len * 0.44, -0.04);
+    local.add(tank);
+
+    const capBack = new THREE.Mesh(
+      new THREE.SphereGeometry(0.155, 20, 12, 0, Math.PI * 2, 0, Math.PI / 2),
+      bodyMat
+    );
+    capBack.position.set(0, len * 0.44 + 0.21, -0.04);
+    local.add(capBack);
+
+    const capFront = new THREE.Mesh(
+      new THREE.SphereGeometry(0.155, 20, 12, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2),
+      bodyMat
+    );
+    capFront.position.set(0, len * 0.44 - 0.21, -0.04);
+    local.add(capFront);
+
+    // Metal cradle feet under the tank
+    const footGeo = new THREE.BoxGeometry(0.18, 0.03, 0.08);
+    const foot1 = new THREE.Mesh(footGeo, mats.steel);
+    foot1.position.set(0, len * 0.24, -0.19);
+    local.add(foot1);
+    const foot2 = new THREE.Mesh(footGeo, mats.steel);
+    foot2.position.set(0, len * 0.64, -0.19);
+    local.add(foot2);
+
+    // Top pump motor + brass/steel volute head
+    const motor = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.082, 0.082, 0.24, 18),
+      accentMat || mats.insulation
+    );
+    motor.position.set(0, len * 0.34, 0.175);
+    local.add(motor);
+
+    const pumpHead = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.095, 0.095, 0.11, 18),
+      mats.brassDark
+    );
+    pumpHead.position.set(0, len * 0.56, 0.175);
+    local.add(pumpHead);
+
+    // Brass manifold neck + circular pressure gauge (manomètre)
+    const neck = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.024, 0.024, 0.12, 12),
+      mats.brass
+    );
+    neck.rotation.x = Math.PI / 2;
+    neck.position.set(0, len * 0.62, 0.245);
+    local.add(neck);
+
+    const gaugeCase = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.052, 0.052, 0.03, 20),
+      mats.steel
+    );
+    gaugeCase.position.set(0, len * 0.62, 0.31);
+    local.add(gaugeCase);
+
+    const gaugeDial = new THREE.Mesh(
+      new THREE.CircleGeometry(0.045, 20),
+      mats.meterDial
+    );
+    gaugeDial.position.set(0, len * 0.62, 0.326);
+    gaugeDial.rotation.z = -Math.PI / 2;
+    local.add(gaugeDial);
+
+    // Compact black pressure switch box beside the motor
+    const switchBox = new THREE.Mesh(
+      new THREE.BoxGeometry(0.085, 0.085, 0.065),
+      mats.rubber
+    );
+    switchBox.position.set(0.095, len * 0.44, 0.21);
+    local.add(switchBox);
+
+    // Rear inlet collar + front 1" female (26×34) brass discharge union aligned with port 0
+    const outletPipe = new THREE.Mesh(
+      new THREE.CylinderGeometry(Math.max(r * 1.1, 0.038), Math.max(r * 1.1, 0.038), len * 0.28, 16),
+      accentMat || mats.brass
+    );
+    outletPipe.position.set(0, len - 0.1, 0);
+    local.add(outletPipe);
+    addHexNut(local, Math.max(r * 1.25, 0.044), 0.052, len - 0.026, mats.brassDark);
+
+    const inletStub = new THREE.Mesh(
+      new THREE.CylinderGeometry(Math.max(r * 1.05, 0.034), Math.max(r * 1.05, 0.034), 0.12, 14),
+      mats.brass
+    );
+    inletStub.position.set(0, 0.06, 0);
+    local.add(inletStub);
+
+    return local;
+  };
+
   if (node.kind === 'compteur') {
+    if (node.startType === 'groupe_hydro_f_26_34') {
+      const local = buildGroupeHydroLocal();
+      local.quaternion.copy(quatFromDir(outDir));
+      group.position.set(start.x, start.y, start.z);
+      group.add(local);
+      tagNode(group, node.id);
+      return group;
+    }
     const local = new THREE.Group();
     const len = FITTING_LENGTH.compteur;
 
@@ -1035,7 +1162,7 @@ export function buildPlacementMesh(
     const vSide = dirToVec(sideDir);
     const firstRingMat = node.water === 'c' ? mats.valveRed : mats.valveBlue;
     const secondRingMat = node.water === 'c' ? mats.valveBlue : mats.valveRed;
-    const isSchell = (tt === 'lavabo' || tt === 'evier') && node.wallSchell !== false;
+    const isSchell = node.wallSchell ?? TERMINAL_FIXTURE_SPEC[tt].defaultSchell;
 
     const addWallInlet = (offsetDist: number, ringMat: THREE.Material) => {
       const inletG = new THREE.Group();
@@ -1146,17 +1273,61 @@ export function buildPlacementMesh(
     return group;
   }
 
+  if (tt === 'groupe_hydro') {
+    const local = buildGroupeHydroLocal();
+    local.quaternion.copy(quatFromDir(outDir));
+    group.position.set(start.x, start.y, start.z);
+    group.add(local);
+    tagNode(group, node.id);
+    return group;
+  }
+
   // Standard single-water terminal fitting / appliance
   const local = new THREE.Group();
+
+  const spec = TERMINAL_FIXTURE_SPEC[tt];
+  const effectiveMount = node.mounting ?? spec.defaultMounting;
+  const effectiveSchell = node.wallSchell ?? spec.defaultSchell;
+
+  // Recessed / hollow-wall mounting plate when encastré or cloison creuse
+  if (effectiveMount === 'encastre' || effectiveMount === 'cloison_creuse' || effectiveMount === 'exterieur') {
+    const plateMat = effectiveMount === 'encastre' ? mats.brassDark : mats.steel;
+    const plate = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.052, 0.056, 0.016, 18),
+      plateMat
+    );
+    plate.position.y = 0.018;
+    local.add(plate);
+  }
 
   // Brass coupling nut
   const coupling = new THREE.Mesh(
     new THREE.CylinderGeometry(r * 1.15, r * 1.15, 0.09, 14),
-    accentMat || mats.brass
+    accentMat || (effectiveSchell ? mats.steel : mats.brass)
   );
   coupling.position.y = 0.045;
   local.add(coupling);
   addHexNut(local, r * 1.15, 0.04, 0.065, mats.brassDark);
+
+  // Small chrome Schell / appliance angle stop valve knob when enabled
+  if (effectiveSchell) {
+    const ringMat = node.water === 'c' ? mats.valveRed : mats.valveBlue;
+    const stem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.014, 0.014, 0.05, 10),
+      mats.steel
+    );
+    stem.rotation.x = Math.PI / 2;
+    stem.position.set(0, 0.075, r * 1.15 + 0.025);
+    local.add(stem);
+
+    const knob = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.024, 0.022, 0.024, 12),
+      ringMat
+    );
+    knob.rotation.x = Math.PI / 2;
+    knob.position.set(0, 0.075, r * 1.15 + 0.052);
+    local.add(knob);
+  }
 
   if (tt === 'wc') {
     const base = new THREE.Mesh(
@@ -1217,11 +1388,14 @@ export function buildPlacementMesh(
 export function buildPortMarkerMesh(
   port: PortPlacement,
   mats: PlumbingMaterialLib,
-  isActive: boolean
+  isActive: boolean,
+  isLinkSelected = false
 ): THREE.Group {
   const g = new THREE.Group();
   const isTarget = port.role === 'fixture_target';
-  const mat = isTarget
+  const mat = isLinkSelected
+    ? mats.portLinkSelected
+    : isTarget
     ? port.connectedById
       ? mats.portConnected
       : port.water === 'c'
@@ -1229,14 +1403,14 @@ export function buildPortMarkerMesh(
       : mats.portColdWaiting
     : isActive
     ? mats.portActive
-    : port.occupiedById
+    : port.occupiedById || port.connectedById
     ? mats.portOccupied
     : mats.portFree;
 
   const ring = new THREE.Mesh(
     new THREE.TorusGeometry(
-      isActive ? 0.095 : isTarget ? 0.072 : 0.068,
-      isActive ? 0.016 : isTarget ? 0.015 : 0.012,
+      isLinkSelected ? 0.11 : isActive ? 0.095 : isTarget ? 0.072 : 0.068,
+      isLinkSelected ? 0.022 : isActive ? 0.016 : isTarget ? 0.015 : 0.012,
       10,
       20
     ),
@@ -1247,12 +1421,19 @@ export function buildPortMarkerMesh(
 
   // Invisible larger sphere hit-target for effortless mouse & touch picking
   const hit = new THREE.Mesh(
-    new THREE.SphereGeometry(isTarget ? 0.13 : 0.115, 10, 8),
+    new THREE.SphereGeometry(isTarget ? 0.14 : 0.125, 10, 8),
     mats.hitInvisible
   );
   g.add(hit);
 
-  if (isActive && !isTarget) {
+  if (isLinkSelected) {
+    const marker = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.068, 0),
+      mats.portLinkSelected
+    );
+    marker.position.y = 0.15;
+    g.add(marker);
+  } else if (isActive && !isTarget) {
     const cone = new THREE.Mesh(
       new THREE.ConeGeometry(0.055, 0.14, 12),
       mats.portActive
@@ -1292,6 +1473,44 @@ export function buildGizmoHandlesMesh(
 ): THREE.Group | null {
   const { node, start, end, inDir } = placement;
   const g = new THREE.Group();
+
+  const addFreeMoveHandle = (targetGroup: THREE.Group) => {
+    if (node.parentId || node.kind === 'compteur') return;
+    const anchor = new THREE.Vector3(start.x, start.y + 0.38, start.z);
+    const stemGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(start.x, start.y, start.z),
+      anchor,
+    ]);
+    const stem = new THREE.Line(
+      stemGeo,
+      new THREE.LineBasicMaterial({ color: 0x4f46e5, transparent: true, opacity: 0.7 })
+    );
+    targetGroup.add(stem);
+
+    const moveGroup = new THREE.Group();
+    moveGroup.position.copy(anchor);
+    const gem = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.088, 0),
+      mats.gizmoMove
+    );
+    moveGroup.add(gem);
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.13, 0.012, 8, 22),
+      mats.gizmoMove
+    );
+    ring.rotation.x = Math.PI / 2;
+    moveGroup.add(ring);
+    const hit = new THREE.Mesh(
+      new THREE.SphereGeometry(0.2, 10, 8),
+      mats.hitInvisible
+    );
+    moveGroup.add(hit);
+    moveGroup.traverse((c) => {
+      c.userData.gizmoType = 'move';
+      c.userData.nodeId = node.id;
+    });
+    targetGroup.add(moveGroup);
+  };
 
   if (node.kind === 'tube') {
     const p0 = new THREE.Vector3(start.x, start.y, start.z);
@@ -1366,6 +1585,7 @@ export function buildGizmoHandlesMesh(
     });
     g.add(endGroup);
 
+    addFreeMoveHandle(g);
     return g;
   }
 
@@ -1461,6 +1681,12 @@ export function buildGizmoHandlesMesh(
 
     // Store frame basis so pointermove can smoothly read exact angle
     g.userData.frame = getElbowFrame(uIn);
+    addFreeMoveHandle(g);
+    return g;
+  }
+
+  if (!node.parentId && node.kind !== 'compteur') {
+    addFreeMoveHandle(g);
     return g;
   }
 

@@ -72,6 +72,8 @@ export interface ShoppingPrefs {
   customUnitPrices: Record<string, number>; // shoppingKey -> manual price override
   includeCollectorAccessories?: boolean;
   projectName?: string;
+  schemaSpacing?: number;
+  ownedQty?: Record<string, number>;
 }
 
 export type OutletKind = 'appareil' | 'alimentation';
@@ -125,6 +127,8 @@ export interface OutletPoint {
   adapterLabel: string;
   adapterQty: number;
   adapterCatalogId?: string;
+  /** Petite vanne / robinet d'arrêt type Schell associé à ce point */
+  wallSchell?: boolean;
   configured?: boolean;
   notes?: string;
 }
@@ -241,4 +245,5 @@ export const DEFAULT_PREFS: ShoppingPrefs = {
   customUnitPrices: {},
   includeCollectorAccessories: false,
   projectName: 'Réseau d’eau — Maison',
+  ownedQty: {},
 };

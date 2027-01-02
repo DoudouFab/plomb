@@ -1,4 +1,4 @@
-import { TubeFinish, WaterType } from './plumbing';
+import { OutletMounting, PresentFittingType, TubeFinish, WaterType } from './plumbing';
 
 export type DirKey = '+x' | '-x' | '+y' | '-y' | '+z' | '-z';
 
@@ -19,6 +19,7 @@ export type StartFixtureType =
   | 'compteur_m_20_27'
   | 'compteur_f_20_27'
   | 'compteur_f_26_34'
+  | 'groupe_hydro_f_26_34'
   | 'pehd_25'
   | 'pehd_32'
   | 'chauffe_eau'
@@ -38,6 +39,7 @@ export type TerminalFixtureType =
   | 'lave_vaisselle'
   | 'robinet_ext'
   | 'chauffe_eau'
+  | 'groupe_hydro'
   | 'adoucisseur';
 
 export interface FixtureConnectionRef {
@@ -50,6 +52,8 @@ export interface BuilderNode {
   parentId: string | null;
   /** Which output port of the parent this node attaches to (0 for linear, 0..N-1 for collector, 0=straight / 1=branch for tee) */
   parentPort: number;
+  /** World 3D coordinates for independent / detached root nodes (when parentId is null) */
+  freePos?: Vec3Tuple;
   kind: BuilderNodeKind;
   label: string;
   water: WaterType;
@@ -88,7 +92,9 @@ export interface BuilderNode {
   startType?: StartFixtureType;
   /** End fitting / appliance subtype for 'raccord' */
   terminalType?: TerminalFixtureType;
-  /** Render chrome wall-mounted Schell stop valves on the same wall plane (default true for lavabo/evier) */
+  /** Type de pose / encastrement de l'appareil ou sortie ('apparent' | 'encastre' | 'cloison_creuse' | 'sol' | 'exterieur') */
+  mounting?: OutletMounting;
+  /** Render and include small wall-mounted Schell / appliance stop valve(s) in BOM & shopping list */
   wallSchell?: boolean;
   /** Set on the final node of an auto-routed run connecting to a dual-water fixture's waiting inlet */
   connectsToFixture?: FixtureConnectionRef;
@@ -199,6 +205,7 @@ export const START_FIXTURE_LABELS: Record<StartFixtureType, string> = {
   compteur_m_20_27: 'Compteur d’eau — Mâle 3/4" (20×27)',
   compteur_f_20_27: 'Compteur d’eau — Femelle 3/4" (20×27)',
   compteur_f_26_34: 'Compteur d’eau — Femelle 1" (26×34)',
+  groupe_hydro_f_26_34: 'Groupe hydrophore (hydro) — Femelle 1" (26×34)',
   pehd_25: 'Arrivée principale PEHD Ø25',
   pehd_32: 'Arrivée principale PEHD Ø32',
   chauffe_eau: 'Sortie chauffe-eau / ballon — Mâle 3/4" (20×27)',
@@ -219,6 +226,7 @@ export const TERMINAL_FIXTURE_LABELS: Record<TerminalFixtureType, string> = {
   lave_vaisselle: 'Lave-vaisselle',
   robinet_ext: 'Robinet extérieur / Arrosage',
   chauffe_eau: 'Chauffe-eau / Ballon ECS',
+  groupe_hydro: 'Groupe hydrophore (hydro) — F 1" (26×34)',
   adoucisseur: 'Adoucisseur / Filtre',
 };
 
@@ -236,6 +244,7 @@ export const TERMINAL_DEFAULT_DIAMETER: Record<TerminalFixtureType, BuilderDiame
   lave_vaisselle: '16',
   robinet_ext: '16',
   chauffe_eau: '20',
+  groupe_hydro: '26',
   adoucisseur: '26',
 };
 
@@ -249,4 +258,252 @@ export const DUAL_WATER_FIXTURES: TerminalFixtureType[] = [
 export function isDualWaterFixture(t?: TerminalFixtureType): boolean {
   return Boolean(t && DUAL_WATER_FIXTURES.includes(t));
 }
+
+export interface StartFixtureSpec {
+  presentType: PresentFittingType;
+  defaultDiameter: BuilderDiameter;
+  defaultWater: WaterType;
+  threadLabel: string;
+}
+
+export const START_FIXTURE_SPEC: Record<StartFixtureType, StartFixtureSpec> = {
+  compteur_m_20_27: {
+    presentType: 'm_20_27',
+    defaultDiameter: '26',
+    defaultWater: 'f',
+    threadLabel: 'Mâle 3/4" (20×27)',
+  },
+  compteur_f_20_27: {
+    presentType: 'f_20_27',
+    defaultDiameter: '26',
+    defaultWater: 'f',
+    threadLabel: 'Femelle 3/4" (20×27)',
+  },
+  compteur_f_26_34: {
+    presentType: 'f_26_34',
+    defaultDiameter: '26',
+    defaultWater: 'f',
+    threadLabel: 'Femelle 1" (26×34)',
+  },
+  groupe_hydro_f_26_34: {
+    presentType: 'f_26_34',
+    defaultDiameter: '26',
+    defaultWater: 'f',
+    threadLabel: 'Femelle 1" (26×34)',
+  },
+  pehd_25: {
+    presentType: 'pe_25',
+    defaultDiameter: '26',
+    defaultWater: 'f',
+    threadLabel: 'PEHD Ø25',
+  },
+  pehd_32: {
+    presentType: 'pe_32',
+    defaultDiameter: '26',
+    defaultWater: 'f',
+    threadLabel: 'PEHD Ø32',
+  },
+  chauffe_eau: {
+    presentType: 'm_20_27',
+    defaultDiameter: '20',
+    defaultWater: 'c',
+    threadLabel: 'Mâle 3/4" (20×27)',
+  },
+  attente_cuivre: {
+    presentType: 'cuivre_16',
+    defaultDiameter: '16',
+    defaultWater: 'f',
+    threadLabel: 'Cuivre existant Ø16',
+  },
+};
+
+export interface TerminalFixtureSpec {
+  defaultDiameter: BuilderDiameter;
+  defaultMounting: OutletMounting;
+  presentType: PresentFittingType;
+  defaultSchell: boolean;
+  schellShortLabel: string;
+  schellCatalogId: string;
+  schellLabel: string;
+  threadLabel: string;
+  isDual: boolean;
+  forceColdWater?: boolean;
+  isSupplySource?: boolean;
+}
+
+export const TERMINAL_FIXTURE_SPEC: Record<TerminalFixtureType, TerminalFixtureSpec> = {
+  wc: {
+    defaultDiameter: '16',
+    defaultMounting: 'apparent',
+    presentType: 'm_12_17',
+    defaultSchell: true,
+    schellShortLabel: 'Robinet équerre WC 3/8"',
+    schellCatalogId: 'rob-wc-1217',
+    schellLabel: 'Robinet d’arrêt WC équerre M/M 3/8" (12×17)',
+    threadLabel: '3/8" (12×17)',
+    isDual: false,
+  },
+  lave_vaisselle: {
+    defaultDiameter: '16',
+    defaultMounting: 'apparent',
+    presentType: 'f_20_27',
+    defaultSchell: true,
+    schellShortLabel: 'Robinet L-V 3/4"',
+    schellCatalogId: 'rob-mal-2027',
+    schellLabel: 'Robinet machine à laver / L-V mâle 3/4" (20×27)',
+    threadLabel: '3/4" (20×27)',
+    isDual: false,
+    forceColdWater: true,
+  },
+  lave_linge: {
+    defaultDiameter: '16',
+    defaultMounting: 'apparent',
+    presentType: 'f_20_27',
+    defaultSchell: true,
+    schellShortLabel: 'Robinet M-A-L 3/4"',
+    schellCatalogId: 'rob-mal-2027',
+    schellLabel: 'Robinet machine à laver / L-V mâle 3/4" (20×27)',
+    threadLabel: '3/4" (20×27)',
+    isDual: false,
+    forceColdWater: true,
+  },
+  lavabo: {
+    defaultDiameter: '16',
+    defaultMounting: 'cloison_creuse',
+    presentType: 'flexible_38',
+    defaultSchell: true,
+    schellShortLabel: 'Vannes Schell (×2)',
+    schellCatalogId: 'rob-schell-1217',
+    schellLabel: 'Robinet d’arrêt Schell équerre chromé M 1/2" → M 3/8" (12×17)',
+    threadLabel: '3/8" (12×17)',
+    isDual: true,
+  },
+  evier: {
+    defaultDiameter: '16',
+    defaultMounting: 'cloison_creuse',
+    presentType: 'flexible_38',
+    defaultSchell: true,
+    schellShortLabel: 'Vannes Schell (×2)',
+    schellCatalogId: 'rob-schell-1217',
+    schellLabel: 'Robinet d’arrêt Schell équerre chromé M 1/2" → M 3/8" (12×17)',
+    threadLabel: '3/8" (12×17)',
+    isDual: true,
+  },
+  douche: {
+    defaultDiameter: '16',
+    defaultMounting: 'encastre',
+    presentType: 'm_15_21',
+    defaultSchell: false,
+    schellShortLabel: 'Vannes Schell (×2)',
+    schellCatalogId: 'rob-schell-1521',
+    schellLabel: 'Robinet d’arrêt Schell équerre chromé M 1/2" → M 1/2" (15×21)',
+    threadLabel: '1/2" (15×21)',
+    isDual: true,
+  },
+  baignoire: {
+    defaultDiameter: '16',
+    defaultMounting: 'encastre',
+    presentType: 'm_15_21',
+    defaultSchell: false,
+    schellShortLabel: 'Vannes Schell (×2)',
+    schellCatalogId: 'rob-schell-1521',
+    schellLabel: 'Robinet d’arrêt Schell équerre chromé M 1/2" → M 1/2" (15×21)',
+    threadLabel: '1/2" (15×21)',
+    isDual: true,
+  },
+  robinet_ext: {
+    defaultDiameter: '16',
+    defaultMounting: 'exterieur',
+    presentType: 'm_15_21',
+    defaultSchell: true,
+    schellShortLabel: 'Robinet puisage ext. 1/2"',
+    schellCatalogId: 'rob-ext-1521',
+    schellLabel: 'Robinet de puisage extérieur 1/2" (15×21) + nez 3/4"',
+    threadLabel: '1/2" (15×21)',
+    isDual: false,
+    forceColdWater: true,
+  },
+  chauffe_eau: {
+    defaultDiameter: '20',
+    defaultMounting: 'apparent',
+    presentType: 'm_20_27',
+    defaultSchell: false,
+    schellShortLabel: 'Vanne d’arrêt 3/4"',
+    schellCatalogId: 'vanne-mf-20',
+    schellLabel: 'Vanne d’arrêt laiton 1/4 tour M/F 3/4" (20×27)',
+    threadLabel: 'Mâle 3/4" (20×27)',
+    isDual: false,
+    forceColdWater: true,
+  },
+  groupe_hydro: {
+    defaultDiameter: '26',
+    defaultMounting: 'apparent',
+    presentType: 'f_26_34',
+    defaultSchell: false,
+    schellShortLabel: 'Vanne sortie 1" (auto)',
+    schellCatalogId: 'vanne-mf-26',
+    schellLabel: 'Vanne d’arrêt laiton 1/4 tour M/F 1" (26×34)',
+    threadLabel: 'Femelle 1" (26×34)',
+    isDual: false,
+    forceColdWater: true,
+    isSupplySource: true,
+  },
+  adoucisseur: {
+    defaultDiameter: '26',
+    defaultMounting: 'apparent',
+    presentType: 'm_26_34',
+    defaultSchell: false,
+    schellShortLabel: 'Vanne d’arrêt 1"',
+    schellCatalogId: 'vanne-mf-26',
+    schellLabel: 'Vanne d’arrêt laiton 1/4 tour M/F 1" (26×34)',
+    threadLabel: '1" (26×34)',
+    isDual: false,
+    forceColdWater: true,
+  },
+  applique_cloison: {
+    defaultDiameter: '16',
+    defaultMounting: 'cloison_creuse',
+    presentType: 'm_15_21',
+    defaultSchell: false,
+    schellShortLabel: 'Vanne Schell 1/2"',
+    schellCatalogId: 'rob-schell-1521',
+    schellLabel: 'Robinet d’arrêt Schell équerre chromé M 1/2" → M 1/2" (15×21)',
+    threadLabel: '1/2" (15×21)',
+    isDual: false,
+  },
+  raccord_f_15_21: {
+    defaultDiameter: '16',
+    defaultMounting: 'apparent',
+    presentType: 'f_15_21',
+    defaultSchell: false,
+    schellShortLabel: 'Vanne Schell 1/2"',
+    schellCatalogId: 'rob-schell-1521',
+    schellLabel: 'Robinet d’arrêt Schell équerre chromé M 1/2" → M 1/2" (15×21)',
+    threadLabel: 'Femelle 1/2" (15×21)',
+    isDual: false,
+  },
+  raccord_m_15_21: {
+    defaultDiameter: '16',
+    defaultMounting: 'apparent',
+    presentType: 'm_15_21',
+    defaultSchell: false,
+    schellShortLabel: 'Vanne Schell 1/2"',
+    schellCatalogId: 'rob-schell-1521',
+    schellLabel: 'Robinet d’arrêt Schell équerre chromé M 1/2" → M 1/2" (15×21)',
+    threadLabel: 'Mâle 1/2" (15×21)',
+    isDual: false,
+  },
+  raccord_f_20_27: {
+    defaultDiameter: '20',
+    defaultMounting: 'apparent',
+    presentType: 'f_20_27',
+    defaultSchell: false,
+    schellShortLabel: 'Vanne d’arrêt 3/4"',
+    schellCatalogId: 'vanne-mf-20',
+    schellLabel: 'Vanne d’arrêt laiton 1/4 tour M/F 3/4" (20×27)',
+    threadLabel: 'Femelle 3/4" (20×27)',
+    isDual: false,
+  },
+};
+
 

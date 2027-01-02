@@ -67,6 +67,7 @@ export default function App() {
   );
   const [history, setHistory] = useState<ProjectState[]>([]);
   const [future, setFuture] = useState<ProjectState[]>([]);
+  const [builderHistory, setBuilderHistory] = useState<BuilderNetwork[]>([]);
   const [activeTab, setActiveTab] = useState<AppTab>('plan');
   const [highlightedLineId, setHighlightedLineId] = useState<string | null>(null);
   const [focusLineId, setFocusLineId] = useState<string | null>(null);
@@ -217,6 +218,65 @@ export default function App() {
     if (userRef.current) setIsDirty(true);
   }, []);
 
+  const handleChangeSchemaSpacing = useCallback((rawSpacing: number) => {
+    const nextSpacing = Math.max(0.65, Math.min(2.2, Math.round(rawSpacing * 100) / 100));
+    const cur = stateRef.current;
+    const prevSpacing = Math.max(0.65, Math.min(2.2, Number(cur.S.prefs?.schemaSpacing) || 1));
+    const withPref: ProjectState = {
+      ...cur,
+      S: {
+        ...cur.S,
+        prefs: {
+          ...DEFAULT_PREFS,
+          ...(cur.S.prefs || {}),
+          schemaSpacing: nextSpacing,
+        },
+      },
+    };
+    if (builderRef.current.nodes.length > 0) {
+      const { nextState } = projectBuilderToSchema(withPref, builderRef.current);
+      setState(nextState);
+    } else if (Math.abs(nextSpacing - prevSpacing) > 0.001) {
+      // Scale standalone 2D schema coordinates cleanly around top-left origin past the legend
+      const ratio = nextSpacing / prevSpacing;
+      const originX = 90;
+      const originY = 145;
+      const snap = (v: number) => Math.round(v / 5) * 5;
+      const isLegendEl = (x: number, y: number) => x <= 295 && y <= 120;
+      const scaledD = withPref.D.map((el) => {
+        if (el.t === 'p') {
+          if (el.p.every(([px, py]) => isLegendEl(px, py))) return el;
+          return {
+            ...el,
+            p: el.p.map(([px, py]): [number, number] => [
+              snap(originX + (px - originX) * ratio),
+              snap(originY + (py - originY) * ratio),
+            ]),
+          };
+        }
+        if (isLegendEl(el.x, el.y)) return el;
+        return {
+          ...el,
+          x: snap(originX + (el.x - originX) * ratio),
+          y: snap(originY + (el.y - originY) * ratio),
+        };
+      });
+      const scaledO = (withPref.S.O || []).map((o) => ({
+        ...o,
+        x: snap(originX + (o.x - originX) * ratio),
+        y: snap(originY + (o.y - originY) * ratio),
+      }));
+      setState({
+        ...withPref,
+        D: scaledD,
+        S: { ...withPref.S, O: scaledO },
+      });
+    } else {
+      setState(withPref);
+    }
+    if (userRef.current) setIsDirty(true);
+  }, []);
+
   const handleUndo = useCallback(() => {
     setHistory((prev) => {
       if (prev.length === 0) return prev;
@@ -242,6 +302,26 @@ export default function App() {
       return prev.slice(0, -1);
     });
   }, []);
+
+  // Global Ctrl+Z / Cmd+Z undo (and Ctrl+Y / Shift+Ctrl+Z redo) outside 3D mode (3D handles its own stack)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (activeTab === 'builder3d') return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const k = e.key.toLowerCase();
+      if (k === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if ((k === 'z' && e.shiftKey) || k === 'y') {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, handleUndo, handleRedo]);
 
   const handleJumpToLine = useCallback((lineId: string) => {
     setHighlightedLineId(lineId);
@@ -505,6 +585,7 @@ export default function App() {
   const handleResetProject = () => {
     setHistory((prev) => [...prev.slice(-79), state]);
     setFuture([]);
+    setBuilderHistory([]);
     setState(createDefaultProject());
     setBuilderNetwork(createStarterNetwork());
     setConfirmReset(false);
@@ -515,6 +596,7 @@ export default function App() {
     const empty3d = createEmptyNetwork('Nouveau projet');
     setHistory((prev) => [...prev.slice(-79), stateRef.current]);
     setFuture([]);
+    setBuilderHistory([]);
     setState({
       D: [],
       S: {
@@ -767,6 +849,8 @@ export default function App() {
             onRestoreDefault={handleResetProject}
             focusLineId={focusLineId}
             onClearFocusLine={() => setFocusLineId(null)}
+            schemaSpacing={state.S.prefs?.schemaSpacing ?? 1}
+            onChangeSchemaSpacing={handleChangeSchemaSpacing}
           />
         )}
 
@@ -774,6 +858,8 @@ export default function App() {
           <Builder3DView
             network={builderNetwork}
             onChangeNetwork={handleBuilderNetworkChange}
+            history={builderHistory}
+            onChangeHistory={setBuilderHistory}
             onResetToEmpty={handleStartBlankProject}
             onExportToProject={handleExportBuilderToProject}
             onProjectToSchema={handleProjectBuilderToSchema}

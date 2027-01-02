@@ -7,10 +7,13 @@ import {
   ImageDown,
   Layers,
   Link2,
+  Minus,
   MousePointer2,
+  MoveHorizontal,
   PanelRightClose,
   PanelRightOpen,
   Plug,
+  Plus,
   Printer,
   Redo2,
   RotateCcw,
@@ -65,6 +68,8 @@ interface SchemaEditorProps {
   onRestoreDefault: () => void;
   focusLineId: string | null;
   onClearFocusLine: () => void;
+  schemaSpacing?: number;
+  onChangeSchemaSpacing?: (next: number) => void;
 }
 
 const COLD_COLOR = '#174A86';
@@ -85,6 +90,8 @@ export const SchemaEditor: React.FC<SchemaEditorProps> = ({
   onRestoreDefault,
   focusLineId,
   onClearFocusLine,
+  schemaSpacing = 1,
+  onChangeSchemaSpacing,
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [mode, setMode] = useState<ToolMode>('seg');
@@ -982,7 +989,7 @@ export const SchemaEditor: React.FC<SchemaEditorProps> = ({
           <div className="inline-flex items-center border border-slate-200 rounded-md bg-white overflow-hidden">
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.max(0.6, Math.round((z - 0.15) * 100) / 100))}
+              onClick={() => setZoom((z) => Math.max(0.3, Math.round((z - (z > 1.6 ? 0.3 : 0.15)) * 100) / 100))}
               className="p-1.5 text-slate-600 hover:bg-slate-50"
               title="Dézoomer"
             >
@@ -998,13 +1005,48 @@ export const SchemaEditor: React.FC<SchemaEditorProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setZoom((z) => Math.min(2.4, Math.round((z + 0.15) * 100) / 100))}
+              onClick={() => setZoom((z) => Math.min(5, Math.round((z + (z >= 1.5 ? 0.3 : 0.15)) * 100) / 100))}
               className="p-1.5 text-slate-600 hover:bg-slate-50"
               title="Zoomer"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {onChangeSchemaSpacing && (
+            <div
+              className="inline-flex items-center border border-slate-200 rounded-md bg-white overflow-hidden"
+              title="Espacement entre les éléments du schéma 2D"
+            >
+              <button
+                type="button"
+                onClick={() => onChangeSchemaSpacing(Math.max(0.65, Math.round((schemaSpacing - 0.15) * 100) / 100))}
+                className="p-1.5 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                title="Rapprocher les éléments"
+                aria-label="Rapprocher les éléments"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeSchemaSpacing(1)}
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-mono tabular-nums text-slate-700 border-x border-slate-200 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                title="Réinitialiser l’espacement à 100%"
+              >
+                <MoveHorizontal className="w-3 h-3 text-slate-400" />
+                {Math.round(schemaSpacing * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeSchemaSpacing(Math.min(2.2, Math.round((schemaSpacing + 0.15) * 100) / 100))}
+                className="p-1.5 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                title="Espacer davantage les éléments"
+                aria-label="Espacer davantage les éléments"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           <button
             type="button"
@@ -1085,20 +1127,44 @@ export const SchemaEditor: React.FC<SchemaEditorProps> = ({
                 Restaurer le schéma d’origine
               </button>
             </div>
-          ) : (
+          ) : (() => {
+            let maxX = 1400;
+            let maxY = 980;
+            for (const el of state.D) {
+              if (el.t === 'p') {
+                for (const [px, py] of el.p) {
+                  if (px + 140 > maxX) maxX = px + 140;
+                  if (py + 120 > maxY) maxY = py + 120;
+                }
+              } else if (el.t === 't') {
+                const estW = Math.min(220, el.s.length * 7.5);
+                if (el.x + estW + 80 > maxX) maxX = el.x + estW + 80;
+                if (el.y + 90 > maxY) maxY = el.y + 90;
+              } else {
+                if (el.x + 120 > maxX) maxX = el.x + 120;
+                if (el.y + 120 > maxY) maxY = el.y + 120;
+              }
+            }
+            for (const o of state.S.O || []) {
+              if (o.x + 120 > maxX) maxX = o.x + 120;
+              if (o.y + 120 > maxY) maxY = o.y + 120;
+            }
+            const sheetW = Math.ceil(maxX / 20) * 20;
+            const sheetH = Math.ceil(maxY / 20) * 20;
+            return (
             <div
               className="print-full mx-auto shrink-0 bg-white border border-slate-200 shadow-xs rounded-sm overflow-hidden"
               style={{
                 width: zoom <= 1 ? '100%' : `${Math.round(zoom * 100)}%`,
-                maxWidth: zoom <= 1 ? '1280px' : 'none',
-                aspectRatio: '1400 / 980',
+                maxWidth: zoom <= 1 ? `${Math.max(1280, Math.round(sheetW * 0.92))}px` : 'none',
+                aspectRatio: `${sheetW} / ${sheetH}`,
               }}
             >
               <svg
                 ref={svgRef}
-                viewBox="0 0 1400 980"
-                width="1400"
-                height="980"
+                viewBox={`0 0 ${sheetW} ${sheetH}`}
+                width={sheetW}
+                height={sheetH}
                 preserveAspectRatio="xMidYMid meet"
                 xmlns="http://www.w3.org/2000/svg"
                 className={`print-svg block w-full h-full select-none ${
@@ -1129,12 +1195,12 @@ export const SchemaEditor: React.FC<SchemaEditorProps> = ({
                   </pattern>
                 </defs>
 
-                <rect width="1400" height="980" fill="#FFFFFF" />
+                <rect width={sheetW} height={sheetH} fill="#FFFFFF" />
                 {showGrid && (
                   <rect
                     className="no-print"
-                    width="1400"
-                    height="980"
+                    width={sheetW}
+                    height={sheetH}
                     fill="url(#grid-major)"
                     opacity="0.55"
                   />
@@ -1468,7 +1534,8 @@ export const SchemaEditor: React.FC<SchemaEditorProps> = ({
                 )}
               </svg>
             </div>
-          )}
+            );
+          })()}
         </div>
 
         {/* Right Inspector / Progress Panel */}

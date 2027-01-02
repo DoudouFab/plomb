@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Minus, Plus, Sparkles, Trash2, X } from 'lucide-react';
-import { suggestAdapterForOutlet } from '../data/catalog';
+import { getSchellValveForOutlet, suggestAdapterForOutlet } from '../data/catalog';
 import {
   ADAPTER_STATUS_LABELS,
   AdapterFittingStatus,
@@ -65,7 +65,12 @@ export const OutletModal: React.FC<OutletModalProps> = ({
     return suggestAdapterForOutlet(draft, catalog);
   }, [draft, catalog]);
 
-  if (!open || !draft || !suggestion) return null;
+  const schellInfo = useMemo(() => {
+    if (!draft) return null;
+    return getSchellValveForOutlet(draft, catalog);
+  }, [draft, catalog]);
+
+  if (!open || !draft || !suggestion || !schellInfo) return null;
 
   const isInlet = draft.kind === 'alimentation';
   const waterBadge =
@@ -173,7 +178,7 @@ export const OutletModal: React.FC<OutletModalProps> = ({
 
             <div>
               <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                Type de pose
+                Raccord encastré / pose
               </label>
               <select
                 value={draft.mounting}
@@ -227,6 +232,36 @@ export const OutletModal: React.FC<OutletModalProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Petite vanne d'arrêt type Schell */}
+          <label
+            className={`flex items-start justify-between gap-3 rounded-lg border px-3.5 py-2.5 cursor-pointer transition-colors ${
+              draft.wallSchell
+                ? 'bg-blue-50/60 border-[#174A86]/35'
+                : 'bg-slate-50/60 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <input
+                type="checkbox"
+                checked={Boolean(draft.wallSchell)}
+                onChange={(e) => setDraft({ ...draft, wallSchell: e.target.checked })}
+                className="mt-0.5 w-4 h-4 rounded border-slate-300 text-[#174A86] focus:ring-[#174A86]"
+              />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900">
+                  Prévoir petite vanne d’arrêt type Schell / robinet d’appareil
+                </div>
+                <div className="text-[11px] text-slate-600 mt-0.5">
+                  {draft.wallSchell
+                    ? schellInfo.alreadyIncluded
+                      ? `Déjà inclus dans le raccord retenu (${schellInfo.label}).`
+                      : `Ajouté à la liste d’achat : ${schellInfo.qty}× ${schellInfo.label}`
+                    : `Option désactivée (recommandé : ${schellInfo.label}).`}
+                </div>
+              </div>
+            </div>
+          </label>
 
           {/* Section 2: Raccord présent côté appareil / entrée */}
           <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3">

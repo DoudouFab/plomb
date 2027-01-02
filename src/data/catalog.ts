@@ -907,6 +907,28 @@ export const DEFAULT_CATALOG: CatalogItem[] = [
     url: dpSearchUrl('robinet puisage exterieur 15x21'),
     sourceNote: 'Estimation TTC à vérifier sur site',
   },
+  {
+    id: 'rob-schell-1217',
+    sku: 'DP-SCHELL-1217',
+    label: 'Robinet d’arrêt Schell équerre chromé M 1/2" → M 3/8" (12×17)',
+    category: 'vanne',
+    diameter: '16',
+    priceTtc: 6.9,
+    unit: 'pc',
+    url: dpSearchUrl('robinet arret schell equerre 1/2 3/8'),
+    sourceNote: 'Estimation TTC à vérifier sur site',
+  },
+  {
+    id: 'rob-schell-1521',
+    sku: 'DP-SCHELL-1521',
+    label: 'Robinet d’arrêt Schell équerre chromé M 1/2" → M 1/2" (15×21)',
+    category: 'vanne',
+    diameter: '16',
+    priceTtc: 7.2,
+    unit: 'pc',
+    url: dpSearchUrl('robinet arret schell equerre 1/2 1/2'),
+    sourceNote: 'Estimation TTC à vérifier sur site',
+  },
 ];
 
 export const CATEGORY_LABELS: Record<CatalogItem['category'], string> = {
@@ -1311,3 +1333,59 @@ export function suggestAdapterForOutlet(
       };
   }
 }
+
+export interface SchellValveSuggestion {
+  catalogId: string;
+  label: string;
+  qty: number;
+  alreadyIncluded: boolean;
+}
+
+/**
+ * Détermine de façon uniforme la petite vanne / robinet d'arrêt type Schell à prévoir
+ * pour un appareil selon son nom, son filetage présent, sa pose et son diamètre.
+ */
+export function getSchellValveForOutlet(
+  outlet: Pick<
+    OutletPoint,
+    'name' | 'mounting' | 'presentType' | 'diameter' | 'water' | 'adapterCatalogId' | 'presentCatalogId' | 'adapterLabel' | 'presentLabel'
+  >,
+  catalog: CatalogItem[]
+): SchellValveSuggestion {
+  const n = (outlet.name || '').toLowerCase();
+  let catalogId = 'rob-schell-1521';
+  let fallback = 'Robinet d’arrêt Schell équerre chromé M 1/2" → M 1/2" (15×21)';
+
+  if (/\b(lave[- ]?vaisselle|l-v|lave[- ]?linge|machine à laver|\bmal\b)\b/i.test(n)) {
+    catalogId = 'rob-mal-2027';
+    fallback = 'Robinet machine à laver / L-V mâle 3/4" (20×27)';
+  } else if (/\bwc\b|chasse/i.test(n) || outlet.presentType === 'm_12_17') {
+    catalogId = 'rob-wc-1217';
+    fallback = 'Robinet d’arrêt WC équerre M/M 3/8" (12×17)';
+  } else if (outlet.mounting === 'exterieur' || /robinet ext|puisage|arrosage/i.test(n)) {
+    catalogId = 'rob-ext-1521';
+    fallback = 'Robinet de puisage extérieur 1/2" (15×21) + nez 3/4"';
+  } else if (outlet.presentType === 'flexible_38' || outlet.presentType === 'f_12_17') {
+    catalogId = 'rob-schell-1217';
+    fallback = 'Robinet d’arrêt Schell équerre chromé M 1/2" → M 3/8" (12×17)';
+  } else if (outlet.diameter === '26' || outlet.diameter === '32' || outlet.presentType === 'm_26_34' || outlet.presentType === 'f_26_34') {
+    catalogId = 'vanne-mf-26';
+    fallback = 'Vanne d’arrêt laiton 1/4 tour M/F 1" (26×34)';
+  } else if (outlet.diameter === '20' || outlet.presentType === 'm_20_27' || outlet.presentType === 'f_20_27') {
+    catalogId = 'vanne-mf-20';
+    fallback = 'Vanne d’arrêt laiton 1/4 tour M/F 3/4" (20×27)';
+  }
+
+  const item = catalog.find((c) => c.id === catalogId);
+  const label = item ? item.label : fallback;
+  const qty = outlet.water === 'fc' ? 2 : 1;
+
+  const alreadyIncluded =
+    outlet.adapterCatalogId === catalogId ||
+    outlet.presentCatalogId === catalogId ||
+    (outlet.adapterLabel || '').toLowerCase() === label.toLowerCase() ||
+    (outlet.presentLabel || '').toLowerCase() === label.toLowerCase();
+
+  return { catalogId, label, qty, alreadyIncluded };
+}
+
