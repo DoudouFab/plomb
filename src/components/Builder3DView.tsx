@@ -31,6 +31,7 @@ import {
   DIR_SHORT,
   DirKey,
   FittingConnectionMode,
+  PortPlacement,
   START_FIXTURE_LABELS,
   StartFixtureType,
   TERMINAL_DEFAULT_DIAMETER,
@@ -136,6 +137,14 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const [targetCollectorId, setTargetCollectorId] = useState<string>('');
   const [routeNotice, setRouteNotice] = useState<string | null>(null);
   const [dragHud, setDragHud] = useState<{ text: string; tone: 'ok' | 'warn' | 'limit' } | null>(null);
+  const [pendingSnap, setPendingSnap] = useState<{
+    tubeId: string;
+    targetNodeId: string;
+    targetPortIndex: number;
+    targetLabel: string;
+    targetPos: Vec3Tuple;
+    distanceM: number;
+  } | null>(null);
   const [blankStart, setBlankStart] = useState<StartFixtureType>('compteur_m_20_27');
   const [blankDia, setBlankDia] = useState<BuilderDiameter>('26');
   const [blankWater, setBlankWater] = useState<WaterType>('f');
@@ -167,9 +176,13 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
   const onChangeNetworkRef = useRef(onChangeNetwork);
   const pushHistoryRef = useRef<(snapshot: BuilderNetwork) => void>(() => {});
   const undoRef = useRef<() => void>(() => {});
+  const setPendingSnapRef = useRef(setPendingSnap);
+  const setRouteNoticeRef = useRef(setRouteNotice);
 
   networkRef.current = network;
   onChangeNetworkRef.current = onChangeNetwork;
+  setPendingSnapRef.current = setPendingSnap;
+  setRouteNoticeRef.current = setRouteNotice;
   pushHistoryRef.current = (snapshot: BuilderNetwork) => {
     onChangeHistory((prev) => [...prev.slice(-39), snapshot]);
   };
@@ -530,6 +543,30 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     scene.add(gizmoGroup);
     gizmoGroupRef.current = gizmoGroup;
 
+    // Dedicated lightweight highlight ring shown while dragging a tube endpoint near an open fitting
+    const snapRingGroup = new THREE.Group();
+    snapRingGroup.visible = false;
+    const snapTorusGeo = new THREE.TorusGeometry(0.115, 0.016, 12, 32);
+    const snapTorusMat = new THREE.MeshBasicMaterial({
+      color: 0x059669,
+      transparent: true,
+      opacity: 0.92,
+      depthTest: false,
+    });
+    const snapTorus = new THREE.Mesh(snapTorusGeo, snapTorusMat);
+    snapTorus.renderOrder = 20;
+    const snapCoreGeo = new THREE.SphereGeometry(0.055, 16, 12);
+    const snapCoreMat = new THREE.MeshBasicMaterial({
+      color: 0x10b981,
+      transparent: true,
+      opacity: 0.35,
+      depthTest: false,
+    });
+    const snapCore = new THREE.Mesh(snapCoreGeo, snapCoreMat);
+    snapCore.renderOrder = 19;
+    snapRingGroup.add(snapTorus, snapCore);
+    scene.add(snapRingGroup);
+
     // On-demand coalesced rendering + smooth camera damping
     let frameId = 0;
     let renderBusy = false;
@@ -641,6 +678,13 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
           lastNetwork: BuilderNetwork;
           pointerId: number;
           rafPending: boolean;
+          excludedIds?: Set<string>;
+          snapCandidate?: {
+            port: PortPlacement;
+            label: string;
+            distanceM: number;
+            autoSnap: boolean;
+          } | null;
         } = null;
 
     const updatePointer = (e: PointerEvent) => {
@@ -742,7 +786,11 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
             lastNetwork: networkRef.current,
             pointerId: e.pointerId,
             rafPending: false,
+            excludedIds:
+              gType === 'endpoint' ? getDescendantIds(networkRef.current, nodeId) : undefined,
+            snapCandidate: null,
           };
+          setPendingSnapRef.current(null);
           controls.enabled = false;
           renderer.domElement.style.cursor = 'grabbing';
           try {
@@ -926,6 +974,82 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
           dy = Math.round(dy * 20) / 20;
           dz = Math.round(dz * 20) / 20;
         }
+        const rawEnd = {
+          x: drag.startPt.x + dx,
+          y: drag.startPt.y + dy,
+          z: drag.startPt.z + dz,
+        };
+
+        // Detect nearest open fitting or waiting appliance inlet for magnetic snap / attach proposal
+        const SNAP_DIST = 0.45;
+        const SUGGEST_DIST = 0.95;
+        let bestSnap: {
+          port: PortPlacement;
+          label: string;
+          distanceM: number;
+          autoSnap: boolean;
+        } | null = null;
+        if (layoutRef.current && !e.altKey) {
+          const curLay = layoutRef.current;
+          const candidates = [...curLay.fixtureTargets, ...curLay.openPorts];
+          const seenKeys = new Set<string>();
+          let bestScore = Infinity;
+          for (const p of candidates) {
+            const pk = `${p.nodeId}:${p.portIndex}`;
+            if (seenKeys.has(pk)) continue;
+            seenKeys.add(pk);
+            if (p.occupiedById || p.connectedById) continue;
+            if (p.nodeId === drag.nodeId) continue;
+            if (p.nodeId === targetNode.parentId) continue;
+            if (drag.excludedIds?.has(p.nodeId)) continue;
+            const d = Math.hypot(
+              p.pos.x - rawEnd.x,
+              p.pos.y - rawEnd.y,
+              p.pos.z - rawEnd.z
+            );
+            if (d > SUGGEST_DIST) continue;
+            const sameWaterBonus = p.water === targetNode.water ? -0.08 : 0;
+            const targetBonus = p.role === 'fixture_target' ? -0.05 : 0;
+            const score = d + sameWaterBonus + targetBonus;
+            if (score < bestScore) {
+              bestScore = score;
+              const owner = curLay.byId.get(p.nodeId)?.node;
+              const ownerLabel = owner?.label || 'Raccord';
+              const shortLabel =
+                p.label && p.label !== 'Entrée' && p.label !== 'Sortie'
+                  ? `${ownerLabel} (${p.label})`
+                  : ownerLabel;
+              bestSnap = {
+                port: p,
+                label: shortLabel,
+                distanceM: Math.round(d * 100) / 100,
+                autoSnap: d <= SNAP_DIST,
+              };
+            }
+          }
+        }
+        drag.snapCandidate = bestSnap;
+
+        if (bestSnap) {
+          snapRingGroup.visible = true;
+          snapRingGroup.position.set(bestSnap.port.pos.x, bestSnap.port.pos.y, bestSnap.port.pos.z);
+          snapTorus.lookAt(camera.position);
+          const hex = bestSnap.autoSnap ? 0x059669 : 0x4f46e5;
+          snapTorusMat.color.setHex(hex);
+          snapCoreMat.color.setHex(bestSnap.autoSnap ? 0x10b981 : 0x6366f1);
+          const s = bestSnap.autoSnap ? 1.15 : 0.92;
+          snapRingGroup.scale.set(s, s, s);
+        } else {
+          snapRingGroup.visible = false;
+        }
+
+        // If inside auto-snap radius, lock visual endpoint right onto the target fitting
+        if (bestSnap?.autoSnap) {
+          dx = bestSnap.port.pos.x - drag.startPt.x;
+          dy = bestSnap.port.pos.y - drag.startPt.y;
+          dz = bestSnap.port.pos.z - drag.startPt.z;
+        }
+
         const endOff = {
           x: Math.round(dx * 1000) / 1000,
           y: Math.round(dy * 1000) / 1000,
@@ -971,6 +1095,9 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
             hudExtra = ` · Ressort requis`;
           }
         }
+        const attachedRef = bestSnap?.autoSnap
+          ? { nodeId: bestSnap.port.nodeId, portIndex: bestSnap.port.portIndex }
+          : undefined;
         const nextNodes = curNet.nodes.map((n) =>
           n.id === drag.nodeId
             ? {
@@ -980,15 +1107,28 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
                 dir: nearestDirKey(endOff),
                 lengthM: nextLen,
                 label: `Tube ${nextLen} m Ø${n.diameter}`,
+                connectsToFixture: attachedRef,
               }
             : n
         );
         const nextNet = { ...curNet, nodes: nextNodes };
         drag.lastNetwork = nextNet;
-        setDragHud({
-          text: `Long. ${nextLen} m · Extrémité placée${hudExtra}`,
-          tone: statusTone,
-        });
+        if (bestSnap?.autoSnap) {
+          setDragHud({
+            text: `Accrocher → ${bestSnap.label} · ${nextLen} m (relâcher pour raccorder${hudExtra})`,
+            tone: statusTone === 'limit' ? 'limit' : 'ok',
+          });
+        } else if (bestSnap) {
+          setDragHud({
+            text: `Proche de ${bestSnap.label} (${Math.round(bestSnap.distanceM * 100)} cm) · Relâcher pour proposer`,
+            tone: 'warn',
+          });
+        } else {
+          setDragHud({
+            text: `Long. ${nextLen} m · Extrémité placée${hudExtra}`,
+            tone: statusTone,
+          });
+        }
         if (!drag.rafPending) {
           drag.rafPending = true;
           requestAnimationFrame(() => {
@@ -1033,6 +1173,7 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       if (!activeDrag) return;
       const finished = activeDrag;
       activeDrag = null;
+      snapRingGroup.visible = false;
       controls.enabled = true;
       renderer.domElement.style.cursor = '';
       try {
@@ -1043,6 +1184,21 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       if (finished.lastNetwork !== finished.startSnapshot) {
         pushHistoryRef.current(finished.startSnapshot);
         onChangeNetworkRef.current(finished.lastNetwork);
+      }
+      if (finished.type === 'endpoint' && finished.snapCandidate) {
+        if (finished.snapCandidate.autoSnap) {
+          setPendingSnapRef.current(null);
+          setRouteNoticeRef.current(`Accroché à ${finished.snapCandidate.label}`);
+        } else {
+          setPendingSnapRef.current({
+            tubeId: finished.nodeId,
+            targetNodeId: finished.snapCandidate.port.nodeId,
+            targetPortIndex: finished.snapCandidate.port.portIndex,
+            targetLabel: finished.snapCandidate.label,
+            targetPos: { ...finished.snapCandidate.port.pos },
+            distanceM: finished.snapCandidate.distanceM,
+          });
+        }
       }
       setDragHud(null);
     };
@@ -1283,6 +1439,10 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       controls.dispose();
       disposeObjectTree(modelGroup);
       disposeObjectTree(gizmoGroup);
+      snapTorusGeo.dispose();
+      snapTorusMat.dispose();
+      snapCoreGeo.dispose();
+      snapCoreMat.dispose();
       floorGeo.dispose();
       gridHelper.geometry.dispose();
       gMat.dispose();
@@ -1659,6 +1819,72 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
     return () => window.clearTimeout(t);
   }, [routeNotice]);
 
+  useEffect(() => {
+    if (!pendingSnap) return;
+    const t = window.setTimeout(() => setPendingSnap(null), 10000);
+    return () => window.clearTimeout(t);
+  }, [pendingSnap]);
+
+  const handleConfirmPendingSnap = () => {
+    if (!pendingSnap) return;
+    const pl = layout.byId.get(pendingSnap.tubeId);
+    const tube = network.nodes.find((n) => n.id === pendingSnap.tubeId);
+    if (!pl || !tube) {
+      setPendingSnap(null);
+      return;
+    }
+    const endOff = {
+      x: Math.round((pendingSnap.targetPos.x - pl.start.x) * 1000) / 1000,
+      y: Math.round((pendingSnap.targetPos.y - pl.start.y) * 1000) / 1000,
+      z: Math.round((pendingSnap.targetPos.z - pl.start.z) * 1000) / 1000,
+    };
+    const newEnd = {
+      x: pl.start.x + endOff.x,
+      y: pl.start.y + endOff.y,
+      z: pl.start.z + endOff.z,
+    };
+    let nextLen = Math.max(0.15, Math.round(Math.hypot(endOff.x, endOff.y, endOff.z) * 100) / 100);
+    let nextBend = tube.bendOffset;
+    if (nextBend) {
+      const newMid = {
+        x: (pl.start.x + newEnd.x) / 2,
+        y: (pl.start.y + newEnd.y) / 2,
+        z: (pl.start.z + newEnd.z) / 2,
+      };
+      const rawCtrl = {
+        x: newMid.x + nextBend.x,
+        y: newMid.y + nextBend.y,
+        z: newMid.z + nextBend.z,
+      };
+      const { control, metrics } = clampControlToDtu(pl.start, newEnd, rawCtrl, tube.diameter);
+      nextBend = {
+        x: Math.round((control.x - newMid.x) * 1000) / 1000,
+        y: Math.round((control.y - newMid.y) * 1000) / 1000,
+        z: Math.round((control.z - newMid.z) * 1000) / 1000,
+      };
+      nextLen = metrics.arcLengthM;
+    }
+    const nextNodes = network.nodes.map((n) =>
+      n.id === tube.id
+        ? {
+            ...n,
+            endOffset: endOff,
+            bendOffset: nextBend,
+            dir: nearestDirKey(endOff),
+            lengthM: nextLen,
+            label: `Tube ${nextLen} m Ø${n.diameter}`,
+            connectsToFixture: {
+              nodeId: pendingSnap.targetNodeId,
+              portIndex: pendingSnap.targetPortIndex,
+            },
+          }
+        : n
+    );
+    commitNetwork({ ...network, nodes: nextNodes });
+    setRouteNotice(`Accroché à ${pendingSnap.targetLabel}`);
+    setPendingSnap(null);
+  };
+
   // Auto-route orthogonal tubes + 90° elbows from activePort to selected waiting fixture
   const handleAutoRoute = () => {
     if (!activePort || matchingFixtureTargets.length === 0) return;
@@ -2004,9 +2230,39 @@ export const Builder3DView: React.FC<Builder3DViewProps> = ({
       </div>
 
       {/* Subtle centered floating notice */}
-      {routeNotice && !dragHud && (
+      {routeNotice && !dragHud && !pendingSnap && (
         <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-20 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg shadow-sm px-3 py-1.5 text-xs font-medium whitespace-nowrap">
           {routeNotice}
+        </div>
+      )}
+
+      {/* Clickable proposal to attach a tube released close to an open fitting / waiting inlet */}
+      {pendingSnap && !dragHud && (
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 bg-white border border-indigo-200 text-slate-900 rounded-lg shadow-md pl-3 pr-2 py-1.5 text-xs whitespace-nowrap">
+          <Link2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+          <span>
+            Accrocher à <strong className="font-semibold">{pendingSnap.targetLabel}</strong>{' '}
+            <span className="text-slate-500 font-mono">
+              ({Math.round(pendingSnap.distanceM * 100)} cm)
+            </span>{' '}
+            ?
+          </span>
+          <button
+            type="button"
+            onClick={handleConfirmPendingSnap}
+            className="px-2.5 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md cursor-pointer transition-colors"
+          >
+            Accrocher
+          </button>
+          <button
+            type="button"
+            onClick={() => setPendingSnap(null)}
+            className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded cursor-pointer"
+            title="Ignorer"
+            aria-label="Ignorer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
